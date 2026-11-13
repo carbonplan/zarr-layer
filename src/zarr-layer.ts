@@ -6,13 +6,7 @@
  */
 
 import type { Readable } from '@zarrita/storage'
-import {
-  loadDimensionValues,
-  getBands,
-  toSelectorProps,
-  normalizeSelector,
-  hashSelector,
-} from './zarr-utils'
+import { getBands, normalizeSelector, hashSelector } from './zarr-utils'
 import { ZarrStore } from './zarr-store'
 import { maplibreFragmentShaderSource } from './shaders'
 import { ColormapState } from './colormap'
@@ -22,7 +16,6 @@ import type {
   Bounds,
   ColormapArray,
   SpatialDimensions,
-  DimIndicesProps,
   LoadingState,
   LoadingStateCallback,
   MapLike,
@@ -53,7 +46,6 @@ import {
   parseMapboxRenderParameters,
 } from './mapbox-globe-matrix'
 import type { QueryGeometry, QueryOptions, QueryResult } from './query/types'
-import { SPATIAL_DIM_NAMES } from './constants'
 import { MAX_CACHED_REGION_BYTES, WANTED_CACHE_SHARE } from './region-cache'
 import { ZarrLayerNotReadyError } from './errors'
 
@@ -204,11 +196,6 @@ export class ZarrLayer {
   }
 
   private zarrStore: ZarrStore | null = null
-  private levelAssets: string[] = []
-  private dimIndices: DimIndicesProps = {}
-  private dimensionValues: {
-    [key: string]: Float64Array | number[] | string[]
-  } = {}
   private normalizedSelector: NormalizedSelector = {}
   private isRemoved: boolean = false
   /** Settles when the current dataset's metadata init finishes; never rejects
@@ -592,7 +579,6 @@ export class ZarrLayer {
         this.zarrStore.cleanup()
         this.zarrStore = null
       }
-      this.dimensionValues = {}
       this._fillValue = null
       this.fillValueOption = null
       // Reset and recompute fixedDataScale from current clim for the new dataset
@@ -803,9 +789,6 @@ export class ZarrLayer {
 
       const desc = this.zarrStore.describe()
 
-      this.levelAssets = desc.levelAssets
-      this.dimIndices = desc.dimIndices
-
       if (
         this._fillValue === null &&
         desc.fill_value !== null &&
@@ -815,7 +798,6 @@ export class ZarrLayer {
       }
 
       this.normalizedSelector = normalizeSelector(this.selector)
-      await this.loadInitialDimensionValues()
 
       this.refreshCustomShaderConfig()
     } catch (err) {
@@ -825,37 +807,6 @@ export class ZarrLayer {
         this.zarrStore = null
       }
       throw err
-    }
-  }
-
-  private async loadInitialDimensionValues(): Promise<void> {
-    if (!this.zarrStore?.root) return
-
-    const multiscaleLevel =
-      this.levelAssets.length > 0 ? this.levelAssets[0] : null
-
-    for (const [dimName, value] of Object.entries(this.selector)) {
-      this.normalizedSelector[dimName] = toSelectorProps(value)
-    }
-    for (const dimName of Object.keys(this.dimIndices)) {
-      // Skip spatial dimensions - don't load coordinate arrays for these
-      if (!SPATIAL_DIM_NAMES.has(dimName.toLowerCase())) {
-        try {
-          this.dimensionValues[dimName] = await loadDimensionValues(
-            this.dimensionValues,
-            multiscaleLevel,
-            this.dimIndices[dimName],
-            this.zarrStore.root,
-            this.zarrStore.version
-          )
-
-          if (!this.normalizedSelector[dimName]) {
-            this.normalizedSelector[dimName] = { selected: 0 }
-          }
-        } catch (err) {
-          console.warn(`Failed to load dimension values for ${dimName}:`, err)
-        }
-      }
     }
   }
 

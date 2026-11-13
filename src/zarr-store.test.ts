@@ -266,3 +266,93 @@ describe('ZarrStore multiscale metadata', () => {
     expect(await crsFor('EPSG:3857')).toBe('EPSG:3857')
   })
 })
+
+describe('ZarrStore selector coordinates', () => {
+  const storeWithTime = (time: {
+    dtype?: 'float64' | 'int64'
+    chunkShape: number[]
+    chunks: Record<string, number[]>
+    length: number
+  }) =>
+    buildMemoryZarrStore({
+      attributes: { multiscales: [{ datasets: [{ path: '0' }] }] },
+      arrays: [
+        {
+          name: '0/temperature',
+          shape: [time.length, 4, 4],
+          chunkShape: [1, 4, 4],
+          dimensionNames: ['time', 'lat', 'lon'],
+        },
+        {
+          name: '0/time',
+          shape: [time.length],
+          chunkShape: time.chunkShape,
+          dtype: time.dtype ?? 'float64',
+          dimensionNames: ['time'],
+          chunks: time.chunks,
+        },
+      ],
+    })
+
+  const loadTime = async (customStore: MemoryStore) => {
+    const store = new ZarrStore({
+      customStore,
+      variable: 'temperature',
+      version: 3,
+      bounds: [-180, -90, 180, 90],
+      latIsAscending: false,
+      coordinateKeys: ['time'],
+    })
+    await store.initialized
+    return store.describe().coordinates.time
+  }
+
+  it('reads every chunk of a chunked coordinate array', async () => {
+    const time = await loadTime(
+      storeWithTime({
+        length: 5,
+        chunkShape: [2],
+        chunks: { '0': [10, 20], '1': [30, 40], '2': [50, 0] },
+      })
+    )
+    expect(time).toEqual([10, 20, 30, 40, 50])
+  })
+
+  it('converts int64 coordinates to numbers', async () => {
+    const time = await loadTime(
+      storeWithTime({
+        length: 3,
+        dtype: 'int64',
+        chunkShape: [3],
+        chunks: { '0': [100, 200, 300] },
+      })
+    )
+    expect(time).toEqual([100, 200, 300])
+    expect(time.indexOf(200)).toBe(1)
+  })
+})
+
+describe('ZarrStore fill value', () => {
+  it('keeps an int64 fill value as a number', async () => {
+    const store = new ZarrStore({
+      customStore: buildMemoryZarrStore({
+        arrays: [
+          {
+            name: 'count',
+            shape: [4, 4],
+            chunkShape: [4, 4],
+            dtype: 'int64',
+            fillValue: -9999,
+            dimensionNames: ['lat', 'lon'],
+          },
+        ],
+      }),
+      variable: 'count',
+      version: 3,
+      bounds: [-180, -90, 180, 90],
+      latIsAscending: false,
+    })
+    await store.initialized
+    expect(store.describe().fill_value).toBe(-9999)
+  })
+})

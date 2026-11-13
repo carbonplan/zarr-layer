@@ -17,11 +17,6 @@ import {
 } from './types'
 import { SPATIAL_DIMENSION_ALIASES } from './constants'
 
-type CoordinateArray = zarr.Array<zarr.DataType> & {
-  attrs?: Record<string, unknown>
-}
-type CoordinatesMap = Record<string, CoordinateArray>
-
 export const resolveOpenFunc = (
   zarrVersion: 2 | 3 | null
 ): typeof zarr.open => {
@@ -60,13 +55,11 @@ function sanitizeGlslName(name: string): string {
  *
  * @param dimNames - Names of the array dimensions.
  * @param spatialDimensions - Optional explicit mapping for non-standard dimension names.
- * @param coordinates - Optional coordinate variable dictionary (for attaching arrays to dimIndices).
  * @returns A {@link DimIndicesProps} object with lat/lon indices if found.
  */
 export function identifyDimensionIndices(
   dimNames: string[],
-  spatialDimensions?: SpatialDimensions,
-  coordinates?: CoordinatesMap
+  spatialDimensions?: SpatialDimensions
 ): DimIndicesProps {
   // Validate explicit overrides
   const lowerDimNames = dimNames.map((d) => d.toLowerCase())
@@ -103,7 +96,7 @@ export function identifyDimensionIndices(
         indices[key] = {
           name: dimNames[i],
           index: i,
-          array: coordinates ? coordinates[dimNames[i]] : null,
+          array: null,
         }
         break
       }
@@ -114,21 +107,31 @@ export function identifyDimensionIndices(
 }
 
 /**
+ * Converts decoded coordinate data into a plain array: string arrays stay
+ * strings, numeric values (including bigint) become numbers.
+ */
+export function toCoordinateValues(data: unknown): number[] | string[] {
+  if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'string') {
+    return data as string[]
+  }
+  return Array.from(data as ArrayLike<number | bigint>, (v) =>
+    typeof v === 'bigint' ? Number(v) : v
+  )
+}
+
+/**
  * Loads the coordinate values for a specific dimension.
  *
  * Behavior:
  * - Uses cached values if available (does not reload unless the caller resets the cache).
  * - Resolves the correct multiscale level if `levelInfo` is provided.
- * - Converts Zarr buffers into plain JavaScript number arrays.
- * - Converts bigint values to number.
- * - If a slice `[start, end]` is supplied, only a sub-range is returned.
+ * - Converts Zarr buffers into plain JavaScript arrays (bigint becomes number).
  *
  * @param dimensionValues  Cache of already-loaded coordinate arrays.
  * @param levelInfo        Optional multiscale subpath.
  * @param dimIndices      Dimension index info. See {@link DimIndicesProps}.
  * @param root            Root Zarr group location.
  * @param zarrVersion     Zarr version (2 or 3).
- * @param slice           Optional index range `[start, end]` to slice the loaded values.
  *
  * @returns The loaded coordinate array for the dimension.
  */
@@ -137,91 +140,43 @@ export async function loadDimensionValues(
   levelInfo: string | null,
   dimIndices: DimIndicesProps[string],
   root: zarr.Location<Readable>,
-  zarrVersion: 2 | 3 | null,
-  slice?: [number, number]
+  zarrVersion: 2 | 3 | null
 ): Promise<Float64Array | number[] | string[]> {
   if (dimensionValues[dimIndices.name]) return dimensionValues[dimIndices.name]
   const targetRoot = levelInfo ? root.resolve(levelInfo) : root
-  let coordArr
-  if (dimIndices.array) {
-    coordArr = dimIndices.array
-  } else {
-    const coordVar = targetRoot.resolve(dimIndices.name)
-    const localFunc = resolveOpenFunc(zarrVersion)
-    coordArr = await localFunc(coordVar, { kind: 'array' })
-  }
+  const coordVar = targetRoot.resolve(dimIndices.name)
+  const coordArr = await resolveOpenFunc(zarrVersion)(coordVar, {
+    kind: 'array',
+  })
   const coordData = await zarr.get(coordArr)
-  const data = coordData.data
-
-  // Handle string arrays (zarrita returns Array<string> for vlen-utf8)
-  if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'string') {
-    const stringArray = data as string[]
-    if (slice) {
-      return stringArray.slice(slice[0], slice[1])
-    }
-    return stringArray
-  }
-
-  // Handle numeric arrays
-  const coordArray = Array.from(
-    data as ArrayLike<number | bigint>,
-    (v: number | bigint) => (typeof v === 'bigint' ? Number(v) : v)
-  )
-  if (slice) {
-    return coordArray.slice(slice[0], slice[1])
-  }
-  return coordArray
-}
-
-interface BandInfo {
-  band: number | string
-  index: number
-}
-
-function getBandInformation(
-  selector: NormalizedSelector
-): Record<string, BandInfo> {
-  const result: Record<string, BandInfo> = {}
-
-  for (const [key, value] of Object.entries(selector)) {
-    const selected = value?.selected
-    const normalized = Array.isArray(selected) ? selected : null
-
-    if (normalized && Array.isArray(normalized)) {
-      normalized.forEach((v, idx) => {
-        const bandValue = v as string | number
-        // Sanitize band names to be valid GLSL identifiers
-        const rawName =
-          typeof bandValue === 'string' ? bandValue : `${key}_${bandValue}`
-        let bandName = sanitizeGlslName(rawName)
-        // Distinct band values can sanitize to the same GLSL identifier
-        // (e.g. 'band-1' and 'band.1' both become 'band_1'). Without this
-        // guard the later entry silently overwrites the earlier one in
-        // `result`, dropping a band from the render. Suffix collisions with
-        // the index to keep every band addressable.
-        if (result[bandName]) {
-          bandName = `${bandName}_${idx}`
-        }
-        result[bandName] = { band: bandValue, index: idx }
-      })
-    }
-  }
-
-  return result
+  return toCoordinateValues(coordData.data)
 }
 
 export function getBands(
   variable: string,
   selector: NormalizedSelector
 ): string[] {
-  const bandInfo = getBandInformation(selector)
-  const bandNames = Object.keys(bandInfo)
+  const bandNames = new Set<string>()
 
-  if (bandNames.length === 0) {
-    return [variable]
+  for (const [key, value] of Object.entries(selector)) {
+    const selected = value?.selected
+    if (!Array.isArray(selected)) continue
+    selected.forEach((v, idx) => {
+      const bandValue = v as string | number
+      const rawName =
+        typeof bandValue === 'string' ? bandValue : `${key}_${bandValue}`
+      let bandName = sanitizeGlslName(rawName)
+      // Distinct band values can sanitize to the same GLSL identifier
+      // (e.g. 'band-1' and 'band.1' both become 'band_1'); suffix the index
+      // to keep every band addressable.
+      if (bandNames.has(bandName)) {
+        bandName = `${bandName}_${idx}`
+      }
+      bandNames.add(bandName)
+    })
   }
 
-  return bandNames
+  return bandNames.size === 0 ? [variable] : [...bandNames]
 }
 
 export function toSelectorProps(
