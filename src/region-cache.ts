@@ -11,13 +11,10 @@ import type { BandFormat } from './band-format'
 export const MAX_CACHED_REGION_BYTES = 512 * 1024 * 1024
 
 /**
- * Regions the cache may keep: at least the floor, and twice the regions an
- * update wants, so fallbacks fit beside them, up to a hard bound that keeps
- * the count of GL objects (a texture and three buffers each) sane.
+ * Regions the cache may keep however small they are: a bound on the count
+ * of GL objects (a texture and three buffers each).
  */
-export const MIN_CACHED_REGIONS = 128
 export const MAX_CACHED_REGIONS = 1024
-const CACHED_PER_WANTED_REGION = 2
 
 /**
  * Share of the cache one update may want; the rest is headroom for the
@@ -30,13 +27,11 @@ export const MAX_WANTED_REGIONS = MAX_CACHED_REGIONS * WANTED_CACHE_SHARE
 
 export interface RegionCacheLimits {
   maxBytes: number
-  minRegions: number
   maxRegions: number
 }
 
 export const DEFAULT_REGION_CACHE_LIMITS: RegionCacheLimits = {
   maxBytes: MAX_CACHED_REGION_BYTES,
-  minRegions: MIN_CACHED_REGIONS,
   maxRegions: MAX_CACHED_REGIONS,
 }
 
@@ -280,30 +275,17 @@ export class RegionCache {
   }
 
   /**
-   * Protect `visibleKeys`, plus previously protected keys that `retain`
-   * keeps, or, without it, that match none of the `retainKeysNotMatching`
-   * prefixes (an empty prefix matches every key, so `''` retains nothing).
+   * Protect `keys`, plus previously protected keys that `retain` keeps.
    */
   rebuildProtection(
-    visibleKeys: Iterable<string>,
-    {
-      retainKeysNotMatching = '',
-      retain,
-    }: {
-      retainKeysNotMatching?: string | string[]
-      retain?: (key: string) => boolean
-    }
+    keys: Iterable<string>,
+    retain?: (key: string) => boolean
   ): void {
-    const prefixes =
-      typeof retainKeysNotMatching === 'string'
-        ? [retainKeysNotMatching]
-        : retainKeysNotMatching
-    const nextProtected = new Set(visibleKeys)
-    for (const key of this.protectedKeys) {
-      const keep = retain
-        ? retain(key)
-        : !prefixes.some((prefix) => key.startsWith(prefix))
-      if (keep) nextProtected.add(key)
+    const nextProtected = new Set(keys)
+    if (retain) {
+      for (const key of this.protectedKeys) {
+        if (retain(key)) nextProtected.add(key)
+      }
     }
     this.protectedKeys = nextProtected
   }
@@ -326,47 +308,40 @@ export class RegionCache {
     }
   }
 
-  /** Regions the cache may keep while an update wants `wantedCount`. */
-  maxRegionsFor(wantedCount: number): number {
-    const { minRegions, maxRegions } = this.limits
-    return Math.min(
-      maxRegions,
-      Math.max(minRegions, wantedCount * CACHED_PER_WANTED_REGION)
-    )
+  /** Mark cached regions as just used, so eviction reaches them last. */
+  touch(keys: Iterable<string>): void {
+    for (const key of keys) {
+      const region = this.regions.get(key)
+      if (!region) continue
+      this.regions.delete(key)
+      this.regions.set(key, region)
+    }
   }
 
   /**
-   * Drop the oldest unprotected regions until the cache is within its byte
-   * limit and the region count `wantedCount` allows. Protected regions stay
-   * even past both.
+   * Drop the least recently used unprotected regions until the cache is
+   * within its byte and region limits. Protected regions stay even past
+   * both.
    */
-  evict(
-    gl: WebGL2RenderingContext,
-    {
-      wantedCount = 0,
-      maxBytes = this.limits.maxBytes,
-    }: { wantedCount?: number; maxBytes?: number } = {}
-  ): void {
-    const maxRegions = this.maxRegionsFor(wantedCount)
+  evict(gl: WebGL2RenderingContext): void {
+    const { maxBytes, maxRegions } = this.limits
     let totalBytes = 0
     for (const region of this.regions.values()) {
       totalBytes += regionByteLength(region)
     }
-    while (this.regions.size > maxRegions || totalBytes > maxBytes) {
-      let evictedKey: string | null = null
-      for (const key of this.regions.keys()) {
-        if (!this.protectedKeys.has(key)) {
-          evictedKey = key
-          break
-        }
-      }
-      if (!evictedKey) break // All regions are visible, stop
-      const region = this.regions.get(evictedKey)
-      if (region) {
-        totalBytes -= regionByteLength(region)
-        disposeRegion(gl, region)
-      }
-      this.regions.delete(evictedKey)
+    let count = this.regions.size
+    if (count <= maxRegions && totalBytes <= maxBytes) return
+    const victims: string[] = []
+    for (const [key, region] of this.regions) {
+      if (count <= maxRegions && totalBytes <= maxBytes) break
+      if (this.protectedKeys.has(key)) continue
+      victims.push(key)
+      totalBytes -= regionByteLength(region)
+      count--
+    }
+    for (const key of victims) {
+      disposeRegion(gl, this.regions.get(key)!)
+      this.regions.delete(key)
     }
   }
 

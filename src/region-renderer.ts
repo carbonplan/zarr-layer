@@ -625,12 +625,11 @@ export class RegionRenderer {
   }
 
   /**
-   * Evict oldest regions when cache exceeds limit (LRU eviction).
-   * Uses Map iteration order (oldest first).
-   * Never evicts currently visible regions.
+   * Evict the least recently used unprotected regions while the cache is
+   * over its limits.
    */
   private evictOldRegions(gl: WebGL2RenderingContext): void {
-    this.regionCache.evict(gl, { wantedCount: this.wantedKeys.size })
+    this.regionCache.evict(gl)
   }
 
   /**
@@ -1787,6 +1786,7 @@ export class RegionRenderer {
     // state (map bounds or transformer unavailable), so keep the previous
     // set rather than unprotect regions that are still rendered.
     const tiles = this.syntheticCover ?? this.requestedTiles()
+    let used: string[] = []
     if (tiles.length > 0) {
       const drawable = this.drawableWith(gl)
       const retained = new Set<string>()
@@ -1795,19 +1795,19 @@ export class RegionRenderer {
         if (draw.ready) continue
         for (const region of draw.regions) retained.add(region.key)
       }
-      this.regionCache.rebuildProtection([...wantedKeys, ...retained], {
-        retainKeysNotMatching: '',
-      })
+      this.regionCache.rebuildProtection([...wantedKeys, ...retained])
+      used = [...retained, ...wantedKeys]
     } else if (wantedKeys.size > 0) {
       const pending = this.wantedCovered() ? [] : this.pendingAreas()
-      this.regionCache.rebuildProtection(wantedKeys, {
-        retain: (key) => {
-          const bounds = this.regionCache.get(key)?.mercatorBounds
-          return (
-            !!bounds && pending.some((area) => boundsIntersect(area, bounds))
-          )
-        },
+      const retained: string[] = []
+      this.regionCache.rebuildProtection(wantedKeys, (key) => {
+        const bounds = this.regionCache.get(key)?.mercatorBounds
+        const keep =
+          !!bounds && pending.some((area) => boundsIntersect(area, bounds))
+        if (keep) retained.push(key)
+        return keep
       })
+      used = [...retained, ...wantedKeys]
     }
 
     // Abort in-flight fetches for regions no longer wanted.
@@ -1881,6 +1881,7 @@ export class RegionRenderer {
       const cy = center.reduce((sum, r) => sum + r.regionY, 0) / center.length
       prioritizeQueuedFetches(this.requestCanceller, cx, cy)
     }
+    if (dispatched || viewportChanged) this.regionCache.touch(used)
     // Always evict: fetches started on an earlier update have since landed,
     // and their bytes count towards the budget.
     this.evictOldRegions(gl)

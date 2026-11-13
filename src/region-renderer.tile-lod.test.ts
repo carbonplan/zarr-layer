@@ -477,7 +477,8 @@ describe('per-tile level selection', () => {
     for (const key of coarseKeys) {
       expect(cache.isProtected(key)).toBe(false)
     }
-    cache.evict(gl, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(gl)
     expect([...cache].every(([key]) => key.startsWith('1:'))).toBe(true)
   })
 
@@ -670,7 +671,8 @@ describe('per-tile level selection', () => {
     expect(coarse.length).toBeGreaterThan(0)
     for (const key of coarse) expect(cache.isProtected(key)).toBe(true)
 
-    cache.evict(failing, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(failing)
     for (const key of coarse) expect(cache.get(key)).toBeDefined()
     const draws = seam(renderer).plannedDraws(failing)
     expect(draws.length).toBeGreaterThan(0)
@@ -712,7 +714,8 @@ describe('per-tile level selection', () => {
       expect(cache.isProtected(draw.region.key)).toBe(true)
     }
 
-    cache.evict(gl, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(gl)
     for (const draw of draws) expect(cache.get(draw.region.key)).toBeDefined()
     await settle(renderer)
   })

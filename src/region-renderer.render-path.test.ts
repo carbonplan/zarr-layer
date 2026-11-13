@@ -100,7 +100,7 @@ function seedRegion(renderer: RegionRenderer): RegionState {
 
   const cache = (renderer as unknown as Seam).regionCache
   cache.set(region.key, region)
-  cache.rebuildProtection([region.key], { retainKeysNotMatching: '' })
+  cache.rebuildProtection([region.key])
   return region
 }
 
