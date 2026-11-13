@@ -2,7 +2,13 @@ import { mustCreateTexture } from './webgl-utils'
 import type { ColormapArray } from './types'
 
 function hexToRgb(hex: string): [number, number, number] {
-  const cleaned = hex.replace('#', '')
+  let cleaned = hex.replace('#', '')
+  if (cleaned.length === 3) {
+    cleaned = cleaned
+      .split('')
+      .map((c) => c + c)
+      .join('')
+  }
   if (cleaned.length !== 6) {
     throw new Error(`Invalid hex color: ${hex}`)
   }
