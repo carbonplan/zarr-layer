@@ -41,10 +41,9 @@ export const DEFAULT_REGION_CACHE_LIMITS: RegionCacheLimits = {
 }
 
 /**
- * Bytes a region's pixel data occupies, on the CPU and on the GPU: the
- * interleaved data and its main texture, and the bands, as arrays until a
- * band texture takes them. A single band doubling as the interleaved data
- * is counted once.
+ * Bytes a region's pixel data occupies, on the CPU and on the GPU: its
+ * textures, and the arrays a fetch left that no texture has taken yet. A
+ * single band doubling as the interleaved data is counted once.
  */
 export function regionByteLength(region: RegionState): number {
   let bytes =
@@ -59,10 +58,9 @@ export function regionByteLength(region: RegionState): number {
 
 /**
  * Bytes `regionByteLength` will count for a region once fetched and
- * uploaded, before it is. A band texture holds each band at its stored
- * size, and its arrays are released. The main texture path keeps the bands
- * as float32 arrays, an interleaved copy of them when there is more than
- * one, and the main texture, the same size again.
+ * uploaded, before it is: its texture alone, since uploading releases the
+ * arrays. A band texture holds each band at its stored size; the main
+ * texture holds up to four channels as float32.
  */
 export function estimateRegionBytes({
   pixels,
@@ -75,9 +73,8 @@ export function estimateRegionBytes({
   bytesPerValue: number
   interleaved: boolean
 }): number {
-  const bandBytes = pixels * bands * bytesPerValue
-  if (!interleaved) return bandBytes
-  return bandBytes * (bands > 1 ? 3 : 2)
+  if (interleaved) return pixels * Math.min(bands, 4) * 4
+  return pixels * bands * bytesPerValue
 }
 
 export function makeRegionKey(
@@ -134,14 +131,16 @@ export function createRegionState(
 }
 
 /**
- * The region's pixels have arrived, in whichever form the active shader
- * reads them. Band-sampling regions carry no interleaved copy, and release
- * their band arrays once the texture holds them, so `data` alone is not the
- * test for whether a region still needs fetching.
+ * The region's pixels have arrived, as arrays or as an uploaded texture.
+ * Uploading releases the arrays, so `data` alone is not the test for whether
+ * a region still needs fetching.
  */
 export function hasRegionData(region: RegionState): boolean {
   return (
-    !!region.data || region.bandData.size > 0 || region.bandTextureKey !== null
+    !!region.data ||
+    region.bandData.size > 0 ||
+    region.textureUploaded ||
+    region.bandTextureKey !== null
   )
 }
 

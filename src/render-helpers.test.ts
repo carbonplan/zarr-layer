@@ -4,7 +4,12 @@ import {
   bindBandTexture,
   ensureRegionGpuResources,
 } from './render-helpers'
-import { createRegionState } from './region-cache'
+import {
+  createRegionState,
+  hasRegionData,
+  regionByteLength,
+  releaseRegionTextures,
+} from './region-cache'
 import type { RegionState } from './region-state'
 
 /**
@@ -146,10 +151,14 @@ describe('ensureRegionGpuResources', () => {
     ensureRegionGpuResources(gl, region)
 
     // Fetch wrote new data and reset the flag (selector change refetch).
+    const refreshed = new Float32Array([5, 6, 7, 8])
+    region.data = refreshed
     region.textureUploaded = false
     expect(ensureRegionGpuResources(gl, region)).toBe(true)
     expect(gl.createTexture).toHaveBeenCalledTimes(1)
     expect(gl.texImage2D).toHaveBeenCalledTimes(2)
+    expect(gl.texImage2D.mock.calls[1][8]).toBe(refreshed)
+    expect(region.data).toBeNull()
     // Geometry is untouched by a data-only refresh.
     expect(gl.bufferData).toHaveBeenCalledTimes(3)
   })
@@ -190,6 +199,43 @@ describe('ensureRegionGpuResources', () => {
       region.indexBuffer,
     ]).toEqual(buffers)
     expect(region.geometryUploaded).toBe(true)
+  })
+
+  it('releases the pixel arrays once the main texture holds them', () => {
+    const gl = fakeGl()
+    const region = fetchedRegion()
+    region.bandData.set('a', region.data!)
+
+    expect(ensureRegionGpuResources(gl, region)).toBe(true)
+    expect(region.data).toBeNull()
+    expect(region.bandData.size).toBe(0)
+    expect(regionByteLength(region)).toBe(region.textureBytes)
+    expect(hasRegionData(region)).toBe(true)
+    // Still drawable from the texture on later frames.
+    expect(ensureRegionGpuResources(gl, region)).toBe(true)
+    expect(gl.texImage2D).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the pixel arrays when the main texture cannot be created', () => {
+    const gl = fakeGl({ failTextures: true })
+    const region = fetchedRegion()
+    const data = region.data
+    region.bandData.set('a', data!)
+
+    expect(ensureRegionGpuResources(gl, region)).toBe(false)
+    expect(region.data).toBe(data)
+    expect(region.bandData.size).toBe(1)
+    expect(region.textureUploaded).toBe(false)
+  })
+
+  it('needs a refetch once a failed fetch drops the data and texture', () => {
+    const gl = fakeGl()
+    const region = fetchedRegion()
+    ensureRegionGpuResources(gl, region)
+
+    releaseRegionTextures(gl, region)
+    expect(hasRegionData(region)).toBe(false)
+    expect(ensureRegionGpuResources(gl, region)).toBe(false)
   })
 
   it('leaves clean geometry alone across frames', () => {
@@ -401,10 +447,16 @@ describe('ensureRegionGpuResources with band rendering', () => {
     ensureRegionGpuResources(gl, region)
     const mainTexture = region.texture
 
-    expect(ensureRegionGpuResources(gl, region, ['red', 'green'])).toBe(true)
+    // The main upload released the arrays, so the bands wait on a refetch.
+    expect(ensureRegionGpuResources(gl, region, ['red', 'green'])).toBe(false)
     expect(gl.deleteTexture).toHaveBeenCalledWith(mainTexture)
     expect(region.texture).toBeNull()
     expect(region.textureBytes).toBe(0)
+    expect(hasRegionData(region)).toBe(false)
+
+    region.bandData.set('red', new Float32Array([1, 2, 3, 4]))
+    region.bandData.set('green', new Float32Array([5, 6, 7, 8]))
+    expect(ensureRegionGpuResources(gl, region, ['red', 'green'])).toBe(true)
   })
 })
 

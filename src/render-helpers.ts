@@ -226,11 +226,9 @@ function packBands(arrays: BandArray[], layerSize: number): BandArray {
  * Upload every band a custom shader samples into one texture array, one band
  * per layer, in the bands' own storage format. Returns false if a band's data
  * is missing, is not stored as `format`, or the texture cannot be allocated,
- * which makes the region undrawable.
- *
- * The band arrays are released once uploaded: the texture is the only copy
- * the region keeps, and anything that needs different bands refetches (from
- * the decoded chunk cache, when it still holds the chunk).
+ * which makes the region undrawable. The band arrays are released once
+ * uploaded; a refetch of different bands reads from the decoded chunk cache
+ * when it still holds the chunk.
  */
 function ensureBandTexture(
   gl: WebGL2RenderingContext,
@@ -301,6 +299,10 @@ function ensureBandTexture(
  * per frame so uploads happen on the context that is actually drawing.
  * Returns false while the region isn't renderable yet.
  *
+ * On either texture path the pixel arrays are released once uploaded: the
+ * texture is the only copy the region keeps, and anything that needs the
+ * pixels in another form refetches.
+ *
  * `requiredBands` names the textures a custom shader will sample. It has to be
  * the same list the draw call uses: this function's return value decides
  * whether the level is considered covered, and a level that displaces its
@@ -333,12 +335,12 @@ export function ensureRegionGpuResources(
     texturesReady = ensureBandTexture(gl, region, requiredBands, bandFormat)
   } else {
     deleteBandTexture(gl, region)
-    // A region fetched for a band-sampling shader has no interleaved copy, so
-    // it stays undrawable here until the refetch that follows the switch.
-    if (!region.data) return false
-    if (!region.texture) region.texture = gl.createTexture()
-    if (!region.texture) return false
     if (!region.textureUploaded) {
+      // A region fetched for a band-sampling shader has no interleaved copy,
+      // so it stays undrawable here until the refetch that follows the switch.
+      if (!region.data) return false
+      if (!region.texture) region.texture = gl.createTexture()
+      if (!region.texture) return false
       const result = uploadDataTexture(gl, {
         texture: region.texture,
         data: region.data,
@@ -350,8 +352,12 @@ export function ensureRegionGpuResources(
       region.textureUploaded = result.uploaded
       region.textureBytes =
         region.width * region.height * Math.min(region.channels, 4) * 4
+      if (region.textureUploaded) {
+        region.data = null
+        region.bandData.clear()
+      }
     }
-    texturesReady = region.textureUploaded
+    texturesReady = region.textureUploaded && !!region.texture
   }
 
   // Buffer objects are reused across re-uploads, so the dirty flag — not the

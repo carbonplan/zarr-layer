@@ -1116,10 +1116,11 @@ export class RegionRenderer {
   }
 
   /**
-   * Estimated pixel bytes of one region once fetched, from its extent in the
-   * level (regions grown past the array, and edge regions, hold less), the
-   * bands the selector reads and the form they are kept in: integer dtypes
-   * stay native for band-sampling shaders, everything else is float32.
+   * Estimated pixel bytes of one region once fetched and uploaded, from its
+   * extent in the level (regions grown past the array, and edge regions,
+   * hold less), the bands the selector reads and the texture that holds
+   * them: integer dtypes stay native in a band texture, the main texture is
+   * float32.
    */
   private regionBytes(
     runtime: LevelRuntime,

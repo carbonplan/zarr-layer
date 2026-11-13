@@ -11,6 +11,7 @@ import {
   isRegionCpuReady,
   isRegionGpuReady,
   makeRegionKey,
+  releaseRegionTextures,
 } from './region-cache'
 import type { RegionState } from './region-state'
 import { bandTextureKey } from './render-helpers'
@@ -114,12 +115,23 @@ describe('isRegionGpuReady', () => {
     expect(isRegionGpuReady(r)).toBe(true)
   })
 
-  it('is false for an uploaded region whose data was dropped', () => {
+  it('stays drawable once the upload has released the data', () => {
     const r = cpuReadyRegion()
     r.textureUploaded = true
     r.geometryUploaded = true
     r.data = null
+    expect(isRegionGpuReady(r)).toBe(true)
+  })
+
+  it('is false once a failed refetch releases the texture too', () => {
+    const r = cpuReadyRegion()
+    r.texture = {} as WebGLTexture
+    r.textureUploaded = true
+    r.geometryUploaded = true
+    r.data = null
+    releaseRegionTextures(fakeGl(), r)
     expect(isRegionGpuReady(r)).toBe(false)
+    expect(hasRegionData(r)).toBe(false)
   })
 
   it('requires the band textures a custom shader will sample', () => {
@@ -168,6 +180,13 @@ describe('hasRegionData', () => {
     // Upload released the band arrays; refetching would be wasted work.
     r.bandTexture = {} as WebGLTexture
     r.bandTextureKey = bandTextureKey(['a'])
+    expect(hasRegionData(r)).toBe(true)
+  })
+
+  it('treats an uploaded main texture as the region data', () => {
+    const r = region(0, 0, 0)
+    r.texture = {} as WebGLTexture
+    r.textureUploaded = true
     expect(hasRegionData(r)).toBe(true)
   })
 })
@@ -291,38 +310,27 @@ describe('RegionCache.evict', () => {
 })
 
 describe('region bytes', () => {
-  it('counts a single band doubling as the interleaved data once, and its texture', () => {
+  it('counts a single band doubling as the interleaved data once', () => {
     const r = region(0, 0, 0)
     const band = new Float32Array(256)
     r.bandData.set('a', band)
     r.data = band
     expect(regionByteLength(r)).toBe(1024)
-    r.textureBytes = 1024
-    expect(regionByteLength(r)).toBe(2048)
-    expect(
-      estimateRegionBytes({
-        pixels: 256,
-        bands: 1,
-        bytesPerValue: 4,
-        interleaved: true,
-      })
-    ).toBe(2048)
   })
 
-  it('estimates the bands, their interleaved copy and its texture', () => {
+  it('estimates the main texture alone, as the upload leaves it', () => {
     const r = region(0, 0, 0)
-    r.bandData.set('a', new Float32Array(256))
-    r.bandData.set('b', new Float32Array(256))
-    r.data = new Float32Array(512)
-    r.textureBytes = 2048
-    expect(
+    r.textureBytes = 256 * 4
+    const estimate = (bands: number) =>
       estimateRegionBytes({
         pixels: 256,
-        bands: 2,
+        bands,
         bytesPerValue: 4,
         interleaved: true,
       })
-    ).toBe(regionByteLength(r))
+    expect(estimate(1)).toBe(regionByteLength(r))
+    r.textureBytes = 256 * 2 * 4
+    expect(estimate(2)).toBe(regionByteLength(r))
   })
 
   it('estimates a band texture at its stored size alone', () => {
