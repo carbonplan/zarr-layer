@@ -28,7 +28,6 @@ import type {
   MapLike,
   NormalizedSelector,
   Selector,
-  Bounds,
   DimIndicesProps,
   ResolutionLevel,
 } from './types'
@@ -557,22 +556,28 @@ export class RegionRenderer {
     this.levelMetadataFetched.add(levelIndex)
 
     try {
-      const meta = await this.zarrStore.getResolutionLevelMetadata(level.asset)
-      level.shape = meta.shape
-      level.chunks = meta.chunks
-      // Only set scaleFactor/addOffset if defined - leave undefined for dataset-level fallback
-      if (meta.scaleFactor !== undefined) {
-        level.scaleFactor = meta.scaleFactor
-      }
-      if (meta.addOffset !== undefined) {
-        level.addOffset = meta.addOffset
-      }
-      level.fillValue = meta.fillValue
-      level.dtype = meta.dtype
+      this.applyLevelMetadata(
+        level,
+        await this.zarrStore.getResolutionLevelMetadata(level.asset)
+      )
     } catch (err) {
       console.warn(`Failed to load metadata for level ${level.asset}:`, err)
       // Already marked as fetched - won't retry
     }
+  }
+
+  /** Copy fetched level metadata onto the level, keeping known scale/offset. */
+  private applyLevelMetadata(
+    level: ResolutionLevel,
+    meta: Awaited<ReturnType<ZarrStore['getResolutionLevelMetadata']>>
+  ): void {
+    level.shape = meta.shape
+    level.chunks = meta.chunks
+    // Left undefined for the dataset-level fallback
+    if (meta.scaleFactor !== undefined) level.scaleFactor = meta.scaleFactor
+    if (meta.addOffset !== undefined) level.addOffset = meta.addOffset
+    level.fillValue = meta.fillValue
+    level.dtype = meta.dtype
   }
 
   /**
@@ -599,19 +604,10 @@ export class RegionRenderer {
         this.levelMetadataFetched.add(index)
 
         try {
-          const meta = await this.zarrStore.getResolutionLevelMetadata(
-            level.asset
+          this.applyLevelMetadata(
+            level,
+            await this.zarrStore.getResolutionLevelMetadata(level.asset)
           )
-          level.shape = meta.shape
-          level.chunks = meta.chunks
-          if (meta.scaleFactor !== undefined) {
-            level.scaleFactor = meta.scaleFactor
-          }
-          if (meta.addOffset !== undefined) {
-            level.addOffset = meta.addOffset
-          }
-          level.fillValue = meta.fillValue
-          level.dtype = meta.dtype
         } catch (err) {
           console.warn(`Failed to load shape for level ${level.asset}:`, err)
         }
@@ -1765,8 +1761,8 @@ export class RegionRenderer {
    * Reset visible region state after a level switch.
    * This clears stale coordinates from the previous level and forces
    * a fresh viewport calculation on the next update.
-   * Note: We intentionally do NOT clear visibleRegionKeys here - old regions
-   * need eviction protection until new level's regions are computed.
+   * Eviction protection is left as is: old regions stay protected until the
+   * new level's regions are computed.
    */
   private resetVisibleRegions(): void {
     this.wantedRegions = new Map()
@@ -2158,11 +2154,7 @@ export class RegionRenderer {
     }
   }
 
-  /**
-   * Render all loaded regions using the unified render path.
-   * Note: Regions have geometry already positioned in mercator space,
-   * so we disable the equirectangular shader correction to avoid double transformation.
-   */
+  /** Draw the planned regions in each world copy. */
   private renderRegions(
     renderer: ZarrRenderer,
     shaderProgram: ShaderProgram,
