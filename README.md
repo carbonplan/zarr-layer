@@ -233,6 +233,8 @@ A non-empty array value nests the result by label, whatever its length: `{ time:
 | `'value'` (default) | Matches exact value in coordinate array (throws if not found) |
 | `'index'`           | Uses value directly as array index                            |
 
+A dimension with no coordinate array, or one that cannot be read, has nothing to match against, so a number given for it is used as the index.
+
 ## custom shaders and uniforms
 
 Custom fragment shaders let you do math on your data to change how it's displayed. This can be useful for things like log scales, combining bands, or aggregating data over a time window. Bands can span separate chunks — each band is fetched in parallel and combined for rendering. There is no practical limit on band count, so a shader can read dozens (e.g. 64-dimensional embeddings). You can pass in `uniforms` to allow user interaction to influence the custom shader code.
