@@ -64,6 +64,8 @@ import {
   getRegionsInBounds,
   getRegionsInWorldBox,
   selectLevelForZoom,
+  setBounded,
+  type RegionBoxCache,
   type LonLatBounds,
   type RegionCoordinate,
 } from './region-math'
@@ -149,6 +151,12 @@ export interface TileRequest {
  */
 const MIN_VIEWPORT_TILES = 16
 const MAX_VIEWPORT_TILE_ZOOM = 24
+
+/**
+ * Tile plans kept, least recently used dropped first: tiles cut to a moving
+ * viewport make a new plan every frame, while the rest are reused.
+ */
+const MAX_TILE_REGION_PLANS = 4096
 
 const wrapLon = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180
 
@@ -332,6 +340,9 @@ export class RegionRenderer {
   private previousDrawnTiles: Map<string, TileRequest> = new Map()
   private drawnTilesRevision: number | null = null
   private tileRegionsMemo: Map<string, RegionCoordinate[]> = new Map()
+  // WGS84 boxes of each level's regions, which never move, so tiles cut to
+  // a moving viewport skip reprojecting them.
+  private regionBoxes: Map<number, RegionBoxCache> = new Map()
   // The level each tile of the current cover targets, by plan key, fitted
   // by the last selection so the whole cover fits the region budget;
   // planning reads it too.
@@ -786,8 +797,14 @@ export class RegionRenderer {
       tileId
     )}${extentKey}`
     const memo = this.tileRegionsMemo.get(key)
-    if (memo) return memo
-    if (this.tileRegionsMemo.size > 4096) this.tileRegionsMemo.clear()
+    if (memo) {
+      setBounded(this.tileRegionsMemo, key, memo, MAX_TILE_REGION_PLANS)
+      return memo
+    }
+    const remember = (regions: RegionCoordinate[]) => {
+      setBounded(this.tileRegionsMemo, key, regions, MAX_TILE_REGION_PLANS)
+      return regions
+    }
     if (this.worldMapping) {
       const regions = getRegionsInWorldBox({
         box: getTileBounds(tileId),
@@ -797,8 +814,12 @@ export class RegionRenderer {
         mapping: this.worldMapping,
         latIsAscending: this.latIsAscending,
       })
-      this.tileRegionsMemo.set(key, regions)
-      return regions
+      return remember(regions)
+    }
+    let regionBoxes = this.regionBoxes.get(levelIndex)
+    if (!regionBoxes) {
+      regionBoxes = new Map()
+      this.regionBoxes.set(levelIndex, regionBoxes)
     }
     const regions: RegionCoordinate[] = []
     const seen = new Set<string>()
@@ -814,6 +835,7 @@ export class RegionRenderer {
         projection: this.projection,
         latIsAscending: this.latIsAscending,
         strict: true,
+        regionBoxes,
       })) {
         const regionKey = `${region.regionX},${region.regionY}`
         if (seen.has(regionKey)) continue
@@ -821,8 +843,7 @@ export class RegionRenderer {
         regions.push(region)
       }
     }
-    this.tileRegionsMemo.set(key, regions)
-    return regions
+    return remember(regions)
   }
 
   /**

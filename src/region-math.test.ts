@@ -6,7 +6,9 @@ import {
   getRegionBounds,
   getRegionSize,
   getRegionsInBounds,
-  getVisibleRegions,
+  MAX_CACHED_REGION_BOXES,
+  setBounded,
+  type RegionBoxCache,
   longitudeWorldFraction,
   selectLevelForZoom,
   type RegionCoordinate,
@@ -331,7 +333,7 @@ describe('getCandidateRegions', () => {
   })
 })
 
-describe('getVisibleRegions', () => {
+describe('getRegionsInBounds', () => {
   const projection = createProjectionContext({
     crs: 'EPSG:4326',
     proj4def: null,
@@ -342,36 +344,47 @@ describe('getVisibleRegions', () => {
     height: 180,
     regionSize: [90, 90] as [number, number],
   }
-  const mapAt = (west: number, south: number, east: number, north: number) =>
-    ({
-      getBounds: () => ({
-        toArray: () => [
-          [west, south],
-          [east, north],
-        ],
-      }),
-    } as never)
+  const bounds = { west: -10, south: -10, east: 10, north: 10 }
 
-  it('returns exactly the regions overlapping the viewport', () => {
-    const regions = getVisibleRegions({
-      map: mapAt(-10, -10, 10, 10),
+  it('returns exactly the regions overlapping the bounds', () => {
+    const regions = getRegionsInBounds({
+      bounds,
       xyLimits: WORLD,
       levelMeta,
       projection,
       latIsAscending: false,
     })
-    // 4x2 grid of 90° regions; a viewport straddling (0,0) touches the two
-    // middle columns in both rows.
+    // 4x2 grid of 90° regions; bounds straddling (0,0) touch the two middle
+    // columns in both rows.
     const keys = regions.map((r) => `${r.regionX},${r.regionY}`).sort()
     expect(keys).toEqual(['1,0', '1,1', '2,0', '2,1'])
   })
 
+  it('returns empty without limits, level, or transformer', () => {
+    const args = { bounds, levelMeta, projection, latIsAscending: false }
+    expect(getRegionsInBounds({ ...args, xyLimits: null })).toEqual([])
+    expect(
+      getRegionsInBounds({ ...args, xyLimits: WORLD, levelMeta: null })
+    ).toEqual([])
+    expect(
+      getRegionsInBounds({
+        ...args,
+        xyLimits: WORLD,
+        projection: { ...projection, toWGS84: null },
+      })
+    ).toEqual([])
+  })
+
   it('finds the wrapped half cell of a node-registered global extent', () => {
     const limits = { ...WORLD, xMin: -180.5, xMax: 179.5 }
-    const regions = getVisibleRegions({
-      map: mapAt(179.6, -10, 179.9, 10),
+    const regions = getRegionsInBounds({
+      bounds: { west: 179.6, south: -10, east: 179.9, north: 10 },
       xyLimits: limits,
-      levelMeta,
+      levelMeta: {
+        width: 360,
+        height: 180,
+        regionSize: [90, 90] as [number, number],
+      },
       projection: createProjectionContext({
         crs: 'EPSG:4326',
         proj4def: null,
@@ -383,46 +396,159 @@ describe('getVisibleRegions', () => {
     expect(keys).toEqual(['0,0', '0,1'])
   })
 
-  it('returns empty without bounds, limits, level, or transformer', () => {
-    const noBoundsMap = { getBounds: () => undefined } as never
-    expect(
-      getVisibleRegions({
-        map: noBoundsMap,
+  it('generates candidates against the extent it verifies with', () => {
+    // The level covers the eastern hemisphere across 20 region columns, and
+    // the bounds sit over its western end. Index math run against the
+    // dataset extent points at columns 10-14; the margin widens that to 8-16,
+    // so the leading columns are never even considered and the west edge of
+    // the level goes missing.
+    const levelLimits = { xMin: 0, xMax: 180, yMin: -90, yMax: 90 }
+    const regions = getRegionsInBounds({
+      bounds: { west: 1, south: -89, east: 89, north: 89 },
+      xyLimits: WORLD,
+      levelMeta: {
+        width: 100,
+        height: 100,
+        regionSize: [5, 5],
+        xyLimits: levelLimits,
+      },
+      projection: createProjectionContext({
+        crs: 'EPSG:4326',
+        proj4def: null,
+        xyLimits: levelLimits,
+      }),
+      latIsAscending: false,
+    })
+
+    expect(regions.some((r) => r.regionX === 0)).toBe(true)
+  })
+})
+
+describe('getRegionsInBounds with cached region boxes', () => {
+  // A deterministic stream of boxes, small and large, some crossing the
+  // antimeridian (east < west) or running past ±180.
+  function boxes(count: number) {
+    let seed = 7
+    const next = () => {
+      seed = (seed * 16807) % 2147483647
+      return seed / 2147483647
+    }
+    const out: Array<{
+      west: number
+      south: number
+      east: number
+      north: number
+    }> = []
+    for (let i = 0; i < count; i++) {
+      const span = [0.5, 5, 40, 200][i % 4] * next()
+      const west = -200 + next() * 400
+      const south = -90 + next() * 170
+      const north = Math.min(90, south + span / 2 + next())
+      let east = west + span
+      if (i % 5 === 0 && east > 180) east -= 360
+      out.push({ west, south, east, north })
+    }
+    // Edges landing on region seams and the antimeridian exactly.
+    out.push({ west: 170, south: -10, east: -170, north: 10 })
+    out.push({ west: 90, south: 0, east: 180, north: 45 })
+    out.push({ west: -180, south: -90, east: 180, north: 90 })
+    return out
+  }
+
+  const cases = [
+    {
+      name: 'EPSG:4326',
+      projection: createProjectionContext({
+        crs: 'EPSG:4326',
+        proj4def: null,
         xyLimits: WORLD,
-        levelMeta,
-        projection,
-        latIsAscending: false,
-      })
-    ).toEqual([])
-    expect(
-      getVisibleRegions({
-        map: mapAt(-10, -10, 10, 10),
-        xyLimits: null,
-        levelMeta,
-        projection,
-        latIsAscending: false,
-      })
-    ).toEqual([])
-    expect(
-      getVisibleRegions({
-        map: mapAt(-10, -10, 10, 10),
-        xyLimits: WORLD,
-        levelMeta: null,
-        projection,
-        latIsAscending: false,
-      })
-    ).toEqual([])
-    // Region indices computed without a source transformer would be wrong, so
-    // the caller renders nothing rather than a misleading partial result.
-    expect(
-      getVisibleRegions({
-        map: mapAt(-10, -10, 10, 10),
-        xyLimits: WORLD,
-        levelMeta,
-        projection: { ...projection, toWGS84: null },
-        latIsAscending: false,
-      })
-    ).toEqual([])
+      }),
+      xyLimits: WORLD,
+      levelMeta: { width: 720, height: 360, regionSize: [45, 45] },
+    },
+    {
+      name: 'a 0-360 longitude extent',
+      projection: createProjectionContext({
+        crs: 'EPSG:4326',
+        proj4def: null,
+        xyLimits: { xMin: 0, xMax: 360, yMin: -90, yMax: 90 },
+      }),
+      xyLimits: { xMin: 0, xMax: 360, yMin: -90, yMax: 90 },
+      levelMeta: { width: 720, height: 360, regionSize: [45, 45] },
+    },
+    {
+      name: 'Lambert conformal conic',
+      projection: createProjectionContext({
+        crs: 'EPSG:4326',
+        proj4def:
+          '+proj=lcc +lat_0=40 +lon_0=-97 +lat_1=33 +lat_2=45 +datum=WGS84 +units=m +no_defs',
+        xyLimits: { xMin: -2.7e6, xMax: 2.7e6, yMin: -1.6e6, yMax: 1.6e6 },
+      }),
+      xyLimits: { xMin: -2.7e6, xMax: 2.7e6, yMin: -1.6e6, yMax: 1.6e6 },
+      levelMeta: { width: 1800, height: 1060, regionSize: [128, 128] },
+    },
+    {
+      name: 'polar stereographic',
+      projection: createProjectionContext({
+        crs: 'EPSG:4326',
+        proj4def:
+          '+proj=stere +lat_0=-90 +lat_ts=-71 +lon_0=0 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs',
+        xyLimits: { xMin: -4e6, xMax: 4e6, yMin: -4e6, yMax: 4e6 },
+      }),
+      xyLimits: { xMin: -4e6, xMax: 4e6, yMin: -4e6, yMax: 4e6 },
+      levelMeta: { width: 1600, height: 1600, regionSize: [100, 100] },
+    },
+  ] as const
+
+  for (const { name, projection, xyLimits, levelMeta } of cases) {
+    it(`matches the uncached result for ${name}`, () => {
+      const meta = {
+        ...levelMeta,
+        regionSize: [...levelMeta.regionSize] as [number, number],
+      }
+      for (const latIsAscending of [false, true]) {
+        const regionBoxes: RegionBoxCache = new Map()
+        let found = 0
+        for (const bounds of boxes(300)) {
+          for (const strict of [false, true]) {
+            const args = {
+              bounds,
+              xyLimits,
+              levelMeta: meta,
+              projection,
+              latIsAscending,
+              strict,
+            }
+            const uncached = getRegionsInBounds(args)
+            const cached = getRegionsInBounds({ ...args, regionBoxes })
+            expect(cached).toEqual(uncached)
+            found += uncached.length
+          }
+        }
+        expect(found).toBeGreaterThan(0)
+        expect(regionBoxes.size).toBeGreaterThan(0)
+      }
+    })
+  }
+})
+
+describe('setBounded', () => {
+  it('drops the least recently set entry once full', () => {
+    const map = new Map<string, number>()
+    setBounded(map, 'a', 1, 2)
+    setBounded(map, 'b', 2, 2)
+    setBounded(map, 'a', 1, 2)
+    setBounded(map, 'c', 3, 2)
+    expect([...map.keys()]).toEqual(['a', 'c'])
+  })
+
+  it('bounds the region box cache', () => {
+    const regionBoxes: RegionBoxCache = new Map()
+    for (let i = 0; i <= MAX_CACHED_REGION_BOXES; i++) {
+      setBounded(regionBoxes, `${i},0`, null, MAX_CACHED_REGION_BOXES)
+    }
+    expect(regionBoxes.size).toBe(MAX_CACHED_REGION_BOXES)
+    expect(regionBoxes.has('0,0')).toBe(false)
   })
 })
 
@@ -675,45 +801,6 @@ describe('getRegionsInBounds strict overlap in EPSG:3857', () => {
       columns: range(7, 15),
       rows: range(0, 8),
     })
-  })
-})
-
-describe('getVisibleRegions with per-level extents', () => {
-  it('generates candidates against the extent it verifies with', () => {
-    // The level covers the eastern hemisphere across 20 region columns, and
-    // the viewport sits over its western end. Index math run against the
-    // dataset extent points at columns 10-14; the margin widens that to 8-16,
-    // so the leading columns are never even considered and the west edge of
-    // the level goes missing.
-    const levelLimits = { xMin: 0, xMax: 180, yMin: -90, yMax: 90 }
-    const regions = getVisibleRegions({
-      map: {
-        getBounds: () => ({
-          getWest: () => 1,
-          getEast: () => 89,
-          toArray: () => [
-            [1, -89],
-            [89, 89],
-          ],
-        }),
-        getZoom: () => 2,
-      } as never,
-      xyLimits: { xMin: -180, xMax: 180, yMin: -90, yMax: 90 },
-      levelMeta: {
-        width: 100,
-        height: 100,
-        regionSize: [5, 5],
-        xyLimits: levelLimits,
-      },
-      projection: createProjectionContext({
-        crs: 'EPSG:4326',
-        proj4def: null,
-        xyLimits: levelLimits,
-      }),
-      latIsAscending: false,
-    })
-
-    expect(regions.some((r) => r.regionX === 0)).toBe(true)
   })
 })
 
