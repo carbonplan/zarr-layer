@@ -30,6 +30,19 @@ import {
 } from './__fixtures__/memory-zarr'
 import type { LevelRuntime } from './region-state'
 
+const decodeFailure = vi.hoisted(() => ({ error: null as Error | null }))
+
+vi.mock('./value-transform', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./value-transform')>()
+  return {
+    ...actual,
+    decodeValues: ((...args: Parameters<typeof actual.decodeValues>) => {
+      if (decodeFailure.error) throw decodeFailure.error
+      return actual.decodeValues(...args)
+    }) as typeof actual.decodeValues,
+  }
+})
+
 /**
  * Integration tests for the (GL-free) fetch pipeline against the in-memory
  * Zarr fixture: a real ZarrStore, real zarrita reads, and the real cache.
@@ -876,6 +889,49 @@ describe('RegionFetcher', () => {
           expect(region.retry).toBeNull()
         } finally {
           warnSpy.mockRestore()
+          errorSpy.mockRestore()
+        }
+      })
+    })
+
+    describe('after the read', () => {
+      const expectFinal = (
+        region: ReturnType<RegionCache['get']>,
+        harness: { releaseRegionTextures: ReturnType<typeof vi.fn> }
+      ) => {
+        expect(region!.failedSelectorVersion).toBe(0)
+        expect(region!.retry).toBeNull()
+        expect(region!.data).toBeNull()
+        expect(region!.bandData.size).toBe(0)
+        expect(region!.loading).toBe(false)
+        expect(harness.releaseRegionTextures).toHaveBeenCalledWith(region)
+      }
+
+      it('is final when decoding throws', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        decodeFailure.error = new TypeError('decode failed')
+        try {
+          const harness = await makeHarness()
+          await harness.fetcher.fetchRegions([{ regionX: 0, regionY: 0 }], 0)
+          expectFinal(harness.cache.get(makeRegionKey(0, 0, 0)), harness)
+          expect(errorSpy).toHaveBeenCalledTimes(1)
+        } finally {
+          decodeFailure.error = null
+          errorSpy.mockRestore()
+        }
+      })
+
+      it('is final when building the geometry throws', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        try {
+          const harness = await makeHarness()
+          harness.createRegionGeometry.mockImplementation(() => {
+            throw new TypeError('coordinates must be finite numbers')
+          })
+          await harness.fetcher.fetchRegions([{ regionX: 0, regionY: 0 }], 0)
+          expectFinal(harness.cache.get(makeRegionKey(0, 0, 0)), harness)
+          expect(errorSpy).toHaveBeenCalledTimes(1)
+        } finally {
           errorSpy.mockRestore()
         }
       })
