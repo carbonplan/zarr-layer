@@ -1101,6 +1101,34 @@ describe('RegionFetcher', () => {
       }
     })
 
+    for (const order of ['C', 'F'] as const) {
+      it(`decodes ${order}-order int64 bands read in one get`, async () => {
+        const selected = [0, 1]
+        const { fetcher, cache } = await makeHarness({
+          bands: { count: 2, selected, order },
+          dtype: 'int64',
+          attributes: { scale_factor: 2, add_offset: 1 },
+          fillValue: 0,
+          bandTextures: true,
+        })
+        await fetcher.fetchRegions([{ regionX: 0, regionY: 0 }], 0)
+        const region = cache.get(makeRegionKey(0, 0, 0))!
+        for (const b of selected) {
+          const rowMajor = chunkData(0, 0).map((v) => {
+            const raw = v + 100 * b
+            return raw === 0 ? NaN : raw * 2 + 1
+          })
+          const expected =
+            order === 'C'
+              ? rowMajor
+              : [0, 1, 2, 3].flatMap((x) => [rowMajor[x], rowMajor[4 + x]])
+          const band = region.bandData.get(`band_${b}`)!
+          expect(band).toBeInstanceOf(Float32Array)
+          expect(Array.from(band)).toEqual(expected)
+        }
+      })
+    }
+
     it('reads a bool band selection band by band', async () => {
       const selected = [0, 1]
       const { fetcher, cache } = await makeHarness({
@@ -1231,6 +1259,40 @@ describe('splitBands', () => {
     const split = splitBands({ data, shape: [2, 3, 2], stride: [1, 2, 6] })
     expect(split.map((b) => Array.from(b))).toEqual(bands)
     expect(split[0]).toBeInstanceOf(Int16Array)
+  })
+})
+
+describe('splitBands of 64-bit integers', () => {
+  const expected = [
+    [0n, 1n, 2n, 3n, 4n, 5n],
+    [10n, 11n, 12n, 13n, 14n, 15n],
+  ]
+  type Split = Parameters<typeof splitBands>[0]['data']
+
+  it('returns views of a C-order result', () => {
+    const data = new BigInt64Array(expected.flat())
+    const bands = splitBands({
+      data: data as unknown as Split,
+      shape: [2, 2, 3],
+      stride: [6, 3, 1],
+    }) as unknown as BigInt64Array[]
+    expect(bands.map((b) => Array.from(b))).toEqual(expected)
+    expect(bands[1].buffer).toBe(data.buffer)
+  })
+
+  it('gathers each band of a Fortran-order result', () => {
+    const data = new BigUint64Array(12)
+    for (let c = 0; c < 2; c++)
+      for (let lon = 0; lon < 3; lon++)
+        for (let lat = 0; lat < 2; lat++)
+          data[c + 2 * lon + 6 * lat] = expected[c][lat * 3 + lon]
+    const bands = splitBands({
+      data: data as unknown as Split,
+      shape: [2, 3, 2],
+      stride: [1, 2, 6],
+    }) as unknown as BigUint64Array[]
+    expect(bands.map((b) => Array.from(b))).toEqual(expected)
+    expect(bands[0]).toBeInstanceOf(BigUint64Array)
   })
 })
 

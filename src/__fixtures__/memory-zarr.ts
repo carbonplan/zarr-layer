@@ -19,7 +19,16 @@ export interface ArraySpec {
   shape: number[]
   chunkShape: number[]
   /** Defaults to 'float32'. */
-  dtype?: 'float32' | 'float64' | 'int8' | 'uint8' | 'int16' | 'uint16' | 'bool'
+  dtype?:
+    | 'float32'
+    | 'float64'
+    | 'int8'
+    | 'uint8'
+    | 'int16'
+    | 'uint16'
+    | 'int64'
+    | 'uint64'
+    | 'bool'
   fillValue?: number | null
   dimensionNames?: string[]
   /** Array-level attributes (e.g. scale_factor, add_offset). */
@@ -72,6 +81,10 @@ const CHUNK_ENCODERS: Record<string, (data: ArrayLike<number>) => Uint8Array> =
     int16: (data) => new Uint8Array(Int16Array.from(data).buffer),
     uint16: (data) => new Uint8Array(Uint16Array.from(data).buffer),
     bool: (data) => Uint8Array.from(data, (v) => (v ? 1 : 0)),
+    int64: (data) =>
+      new Uint8Array(BigInt64Array.from(Array.from(data, BigInt)).buffer),
+    uint64: (data) =>
+      new Uint8Array(BigUint64Array.from(Array.from(data, BigInt)).buffer),
   }
 
 /** Minimal Readable shape; matches zarrita's `Readable` structurally. */

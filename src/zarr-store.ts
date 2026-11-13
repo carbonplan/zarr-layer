@@ -903,6 +903,9 @@ export class ZarrStore {
     if (typeof value === 'number') {
       return value
     }
+    if (typeof value === 'bigint') {
+      return Number(value)
+    }
     return null
   }
 

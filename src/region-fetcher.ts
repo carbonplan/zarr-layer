@@ -114,6 +114,8 @@ const NUMERIC_DTYPES = new Set<string>([
   'uint16',
   'int32',
   'uint32',
+  'int64',
+  'uint64',
   'float16',
   'float32',
   'float64',
