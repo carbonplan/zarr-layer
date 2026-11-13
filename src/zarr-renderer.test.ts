@@ -30,7 +30,7 @@ describe('custom uniforms', () => {
       customFrag,
       customUniforms: { gain: 2, weights: new Float32Array([0.5, 0.25]) },
     }
-    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource, config)
+    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource)
     draw(gl, renderer, config)
 
     expect(gl.callsTo('uniform1f')).toContainEqual({
@@ -49,7 +49,7 @@ describe('custom uniforms', () => {
       customFrag,
       customUniforms: { gain: 1, weights: [1, 2] },
     }
-    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource, config)
+    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource)
     const first = draw(gl, renderer, config)
 
     config.customUniforms = { gain: 1, weights: [3, 4] }
@@ -73,7 +73,7 @@ describe('custom uniforms', () => {
       customFrag,
       customUniforms: { gain: 1, weights: new Float32Array(64) },
     }
-    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource, config)
+    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource)
     expect(() => renderer.getProgram(FAKE_SHADER_DATA, config)).not.toThrow()
   })
 
@@ -89,16 +89,25 @@ describe('custom uniforms', () => {
         customFrag,
         customUniforms: { gain: 1, weights: new Float32Array(64) },
       }
-      const renderer = new ZarrRenderer(
-        gl,
-        maplibreFragmentShaderSource,
-        config
-      )
+      const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource)
       expect(() => renderer.getProgram(FAKE_SHADER_DATA, config)).toThrow(
         /declares \d+ uniform vectors, 65 of them for the custom uniforms and \d+ for the layer and the shader's own; this device allows 16\./
       )
     } finally {
       errorSpy.mockRestore()
     }
+  })
+})
+
+describe('getProgram', () => {
+  it('builds the flat source-projected program for each provider', () => {
+    const gl = createRecordingGl()
+    const renderer = new ZarrRenderer(gl, maplibreFragmentShaderSource)
+    expect(
+      renderer.getProgram(FAKE_SHADER_DATA, undefined, true).projectionMode
+    ).toBe('mapbox-proj4')
+    expect(
+      renderer.getProgram(FAKE_SHADER_DATA, undefined, false).projectionMode
+    ).toBe('maplibre-proj4')
   })
 })

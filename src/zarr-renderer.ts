@@ -17,33 +17,11 @@ export class ZarrRenderer {
   readonly gl: WebGL2RenderingContext
   private fragmentShaderSource: string
   private shaderCache: Map<string, ShaderProgram> = new Map()
-  private customShaderConfig: CustomShaderConfig | null = null
 
-  constructor(
-    gl: WebGL2RenderingContext,
-    fragmentShaderSource: string,
-    customShaderConfig?: CustomShaderConfig
-  ) {
+  constructor(gl: WebGL2RenderingContext, fragmentShaderSource: string) {
     this.gl = ZarrRenderer.resolveGl(gl)
     this.fragmentShaderSource = fragmentShaderSource
-    this.customShaderConfig = customShaderConfig || null
     // Shaders are created lazily in getProgram() when shaderData is available
-  }
-
-  updateMultiBandConfig(config: CustomShaderConfig | null) {
-    if (config && this.customShaderConfig) {
-      const bandsChanged =
-        JSON.stringify(config.bands) !==
-        JSON.stringify(this.customShaderConfig.bands)
-      const fragChanged =
-        config.customFrag !== this.customShaderConfig.customFrag
-      if (bandsChanged || fragChanged) {
-        this.shaderCache.clear()
-      }
-    } else if (config !== this.customShaderConfig) {
-      this.shaderCache.clear()
-    }
-    this.customShaderConfig = config
   }
 
   private static resolveGl(gl: WebGL2RenderingContext): WebGL2RenderingContext {
@@ -51,11 +29,7 @@ export class ZarrRenderer {
       gl &&
       typeof gl.getUniformLocation === 'function' &&
       typeof gl.drawBuffers === 'function'
-    if (hasWebGL2Methods) {
-      gl.getExtension('EXT_color_buffer_float')
-      gl.getExtension('OES_texture_float_linear')
-      return gl
-    }
+    if (hasWebGL2Methods) return gl
     throw new Error('Invalid WebGL2 context: missing required WebGL2 methods')
   }
 
@@ -63,19 +37,13 @@ export class ZarrRenderer {
     shaderData?: ShaderData,
     customShaderConfig?: CustomShaderConfig,
     useMapbox: boolean = false,
-    useWgs84: boolean = false,
     useDirectEcef: boolean = false
   ): ShaderProgram {
-    const projectionMode = resolveProjectionMode(
-      useMapbox,
-      useWgs84,
-      useDirectEcef
-    )
-    const config = customShaderConfig || this.customShaderConfig
+    const projectionMode = resolveProjectionMode(useMapbox, useDirectEcef)
     const variantName = makeShaderVariantKey({
       projectionMode,
       shaderData,
-      customShaderConfig: config,
+      customShaderConfig,
     })
 
     const cached = this.shaderCache.get(variantName)
@@ -86,7 +54,7 @@ export class ZarrRenderer {
     const { shaderProgram } = createShaderProgram(this.gl, {
       fragmentShaderSource: this.fragmentShaderSource,
       shaderData,
-      customShaderConfig: config,
+      customShaderConfig,
       projectionMode,
       variantName,
     })

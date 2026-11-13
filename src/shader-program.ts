@@ -34,7 +34,6 @@ export interface ShaderProgram {
   anchorClipLoc: WebGLUniformLocation | null
   projMatrixLoc: WebGLUniformLocation | null
   fallbackMatrixLoc: WebGLUniformLocation | null
-  tileMercatorCoordsLoc: WebGLUniformLocation | null
   clippingPlaneLoc: WebGLUniformLocation | null
   projectionTransitionLoc: WebGLUniformLocation | null
   climLoc: WebGLUniformLocation | null
@@ -72,20 +71,12 @@ export interface ShaderProgram {
 
 export function resolveProjectionMode(
   useMapbox: boolean = false,
-  useWgs84: boolean = false,
   useDirectEcef: boolean = false
 ): ProjectionMode {
-  // For Mapbox (ECEF, proj4, and non-proj4)
-  if (useMapbox && useDirectEcef) return 'mapbox-ecef'
-  if (useMapbox && useWgs84) return 'mapbox-proj4'
-  if (useMapbox) return 'mapbox'
-  // For MapLibre: projectTile() handles the standard Mercator-driven paths.
-  // The ECEF variant is separate because 4326/proj4 globe rendering
-  // needs vertices built directly on the sphere to avoid Mercator pole clipping.
-  // Requires MapLibre 3.0+ which provides vertexShaderPrelude.
-  if (useDirectEcef) return 'maplibre-ecef'
-  if (useWgs84) return 'maplibre-proj4'
-  return 'maplibre'
+  if (useMapbox) return useDirectEcef ? 'mapbox-ecef' : 'mapbox-proj4'
+  // The ECEF variant builds vertices on the sphere so globe rendering reaches
+  // the poles.
+  return useDirectEcef ? 'maplibre-ecef' : 'maplibre-proj4'
 }
 
 export function makeShaderVariantKey(options: {
@@ -178,28 +169,19 @@ const toFloat32Array = (
   return new Float32Array(arr)
 }
 
-// Projection mode helpers - modes are combinations of input space + projection target
 const isMapboxMode = (mode: ProjectionMode) =>
-  mode === 'mapbox' || mode === 'mapbox-proj4' || mode === 'mapbox-ecef'
-const isMaplibreMode = (mode: ProjectionMode) =>
-  mode === 'maplibre' || mode === 'maplibre-proj4' || mode === 'maplibre-ecef'
+  mode === 'mapbox-proj4' || mode === 'mapbox-ecef'
 
-/** Map ProjectionMode to vertex shader options */
 function getVertexShaderOptions(projectionMode: ProjectionMode): {
   inputSpace: VertexShaderInputSpace
   projection: VertexShaderProjection
 } {
-  const inputSpace: VertexShaderInputSpace =
-    projectionMode === 'maplibre-ecef' || projectionMode === 'mapbox-ecef'
-      ? 'wgs84-direct'
-      : projectionMode.includes('proj4')
-      ? 'wgs84'
-      : 'mercator'
-
+  const inputSpace: VertexShaderInputSpace = projectionMode.endsWith('-ecef')
+    ? 'wgs84-direct'
+    : 'wgs84'
   const projection: VertexShaderProjection = isMapboxMode(projectionMode)
     ? 'mapbox'
     : 'maplibre'
-
   return { inputSpace, projection }
 }
 
@@ -272,9 +254,8 @@ export function createShaderProgram(
     }
   }
 
-  // MapLibre modes use projectTile uniforms, Mapbox has its own
-  const needsMaplibre = isMaplibreMode(projectionMode)
   const needsMapbox = isMapboxMode(projectionMode)
+  const needsMaplibre = !needsMapbox
   const maplibreUniform = (name: string) =>
     needsMaplibre ? gl.getUniformLocation(program, name) : null
   const mapboxUniform = (name: string) =>
@@ -300,19 +281,14 @@ export function createShaderProgram(
     shiftXLoc: gl.getUniformLocation(program, 'shift_x'),
     shiftYLoc: gl.getUniformLocation(program, 'shift_y'),
     worldXOffsetLoc: gl.getUniformLocation(program, 'u_worldXOffset'),
-    // MapLibre modes use projectTile instead of matrix. The Mapbox flat
-    // source-projected (wgs84) shader uses u_eye_matrix, not matrix, so the
-    // compiler drops `matrix` there too — use the non-throwing lookup. All
-    // uploads of matrixLoc are null-guarded (see setMatrix4 in
-    // applyProjectionUniforms).
+    // MapLibre modes have no `matrix`; every upload is null-guarded.
     matrixLoc: needsMaplibre ? null : gl.getUniformLocation(program, 'matrix'),
-    // Eye-coords uniforms exist only in the source-projected flat (wgs84)
-    // shader; other variants optimize them out, so use the non-throwing lookup.
+    // Eye-coords uniforms exist only in the flat (wgs84) shaders; the ECEF
+    // variants optimize them out.
     eyeMatrixLoc: gl.getUniformLocation(program, 'u_eye_matrix'),
     anchorClipLoc: gl.getUniformLocation(program, 'u_anchor_clip'),
     projMatrixLoc: maplibreUniform('u_projection_matrix'),
     fallbackMatrixLoc: maplibreUniform('u_projection_fallback_matrix'),
-    tileMercatorCoordsLoc: maplibreUniform('u_projection_tile_mercator_coords'),
     clippingPlaneLoc: maplibreUniform('u_projection_clipping_plane'),
     projectionTransitionLoc: maplibreUniform('u_projection_transition'),
 
@@ -392,18 +368,12 @@ export function applyProjectionUniforms(
   }
 
   switch (shaderProgram.projectionMode) {
-    case 'maplibre':
     case 'maplibre-proj4':
     case 'maplibre-ecef': {
-      // All MapLibre modes use projectTile uniforms
       if (!projectionData) return
 
       setMatrix4(shaderProgram.projMatrixLoc, projectionData.mainMatrix)
       setMatrix4(shaderProgram.fallbackMatrixLoc, projectionData.fallbackMatrix)
-      setVec4(
-        shaderProgram.tileMercatorCoordsLoc,
-        projectionData.tileMercatorCoords
-      )
       setVec4(shaderProgram.clippingPlaneLoc, projectionData.clippingPlane)
       setFloat(
         shaderProgram.projectionTransitionLoc,
@@ -411,7 +381,6 @@ export function applyProjectionUniforms(
       )
       break
     }
-    case 'mapbox':
     case 'mapbox-proj4':
     case 'mapbox-ecef': {
       // The direct globe ECEF path projects globe-world vertices with the
@@ -433,10 +402,6 @@ export function applyProjectionUniforms(
       if (shaderProgram.tileRenderLoc) {
         gl.uniform1i(shaderProgram.tileRenderLoc, isGlobeTileRender ? 1 : 0)
       }
-      break
-    }
-    default: {
-      setMatrix4(shaderProgram.matrixLoc, matrix)
       break
     }
   }

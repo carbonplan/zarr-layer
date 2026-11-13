@@ -18,16 +18,14 @@ import { createRecordingGl, FAKE_SHADER_DATA } from './__fixtures__/fake-gl'
  * right but the shader or uniform routing wrong (or vice versa) shows up only
  * as a wrong-looking map, so all three layers are pinned here:
  *
- *   1. (useMapbox, useWgs84, useDirectEcef) -> ProjectionMode
+ *   1. (useMapbox, useDirectEcef) -> ProjectionMode
  *   2. ProjectionMode                       -> the GLSL that gets compiled
  *   3. ProjectionMode                       -> which uniforms get uploaded
  */
 
 const ALL_MODES: ProjectionMode[] = [
-  'maplibre',
   'maplibre-proj4',
   'maplibre-ecef',
-  'mapbox',
   'mapbox-proj4',
   'mapbox-ecef',
 ]
@@ -43,31 +41,16 @@ const buildProgram = (projectionMode: ProjectionMode) => {
 }
 
 describe('resolveProjectionMode', () => {
-  it('maps every (provider, source-projection, globe) combination', () => {
-    // useMapbox, useWgs84, useDirectEcef
-    expect(resolveProjectionMode(false, false, false)).toBe('maplibre')
-    expect(resolveProjectionMode(false, true, false)).toBe('maplibre-proj4')
-    expect(resolveProjectionMode(false, false, true)).toBe('maplibre-ecef')
-    expect(resolveProjectionMode(false, true, true)).toBe('maplibre-ecef')
-    expect(resolveProjectionMode(true, false, false)).toBe('mapbox')
-    expect(resolveProjectionMode(true, true, false)).toBe('mapbox-proj4')
-    expect(resolveProjectionMode(true, false, true)).toBe('mapbox-ecef')
-    expect(resolveProjectionMode(true, true, true)).toBe('mapbox-ecef')
+  it('maps every (provider, globe) combination', () => {
+    // useMapbox, useDirectEcef
+    expect(resolveProjectionMode(false, false)).toBe('maplibre-proj4')
+    expect(resolveProjectionMode(false, true)).toBe('maplibre-ecef')
+    expect(resolveProjectionMode(true, false)).toBe('mapbox-proj4')
+    expect(resolveProjectionMode(true, true)).toBe('mapbox-ecef')
   })
 
-  it('defaults to the plain maplibre mode', () => {
-    expect(resolveProjectionMode()).toBe('maplibre')
-  })
-
-  it('lets the provider flag win over the input space', () => {
-    // A mapbox frame must never land on a maplibre mode: the maplibre variants
-    // call projectTile() from a prelude Mapbox does not supply.
-    expect(resolveProjectionMode(true, true, false).startsWith('mapbox')).toBe(
-      true
-    )
-    expect(resolveProjectionMode(true, false, true).startsWith('mapbox')).toBe(
-      true
-    )
+  it('defaults to the flat maplibre mode', () => {
+    expect(resolveProjectionMode()).toBe('maplibre-proj4')
   })
 })
 
@@ -81,23 +64,23 @@ describe('makeShaderVariantKey', () => {
 
   it('recompiles when MapLibre swaps its prelude mid-transition', () => {
     // MapLibre hands a different prelude (and variantName) across the
-    // globe->mercator morph; reusing the cached program would keep projecting
-    // with the old prelude's projectTile().
+    // globe->mercator morph; reusing the cached program would keep the old
+    // prelude.
     const globe = makeShaderVariantKey({
-      projectionMode: 'maplibre',
+      projectionMode: 'maplibre-ecef',
       shaderData: { ...FAKE_SHADER_DATA, variantName: 'globe' },
     })
     const mercator = makeShaderVariantKey({
-      projectionMode: 'maplibre',
+      projectionMode: 'maplibre-ecef',
       shaderData: { ...FAKE_SHADER_DATA, variantName: 'mercator' },
     })
     expect(globe).not.toBe(mercator)
   })
 
   it('keys custom band shaders separately from the base shader', () => {
-    const base = makeShaderVariantKey({ projectionMode: 'mapbox' })
+    const base = makeShaderVariantKey({ projectionMode: 'mapbox-proj4' })
     const banded = makeShaderVariantKey({
-      projectionMode: 'mapbox',
+      projectionMode: 'mapbox-proj4',
       customShaderConfig: { bands: ['red', 'nir'] },
     })
     expect(banded).not.toBe(base)
@@ -107,7 +90,7 @@ describe('makeShaderVariantKey', () => {
   it('keys custom shaders by uniform array length', () => {
     const key = (customUniforms: Record<string, number | number[]>) =>
       makeShaderVariantKey({
-        projectionMode: 'mapbox',
+        projectionMode: 'mapbox-proj4',
         customShaderConfig: { bands: ['a'], customUniforms },
       })
     // Lengths are compiled into the declarations; values are not.
@@ -118,16 +101,11 @@ describe('makeShaderVariantKey', () => {
 })
 
 describe('projection mode -> compiled vertex shader', () => {
-  it('maplibre flat projects through the prelude’s projectTile', () => {
-    const { source } = buildProgram('maplibre')
-    expect(source.vertex).toContain('gl_Position = projectTile(merc);')
-    expect(source.vertex).toContain('#define ZARR_FAKE 1')
-  })
-
-  it('maplibre source-projected uses the eye-coords flat output', () => {
+  it('maplibre flat uses the eye-coords output and the prelude', () => {
     const { source } = buildProgram('maplibre-proj4')
-    // Region-local mercator deltas plus a precomputed anchor: the high-zoom
-    // jitter fix. Falling back to projectTile(merc) here would reintroduce it.
+    // Region-local mercator deltas plus a precomputed anchor keep high zoom
+    // free of jitter.
+    expect(source.vertex).toContain('#define ZARR_FAKE 1')
     expect(source.vertex).toContain('vec2 mercDelta')
     expect(source.vertex).toContain('gl_Position = u_anchor_clip + deltaClip;')
   })
@@ -142,7 +120,7 @@ describe('projection mode -> compiled vertex shader', () => {
   })
 
   it('mapbox flat and globe share one shader driven by the transition', () => {
-    const { source } = buildProgram('mapbox')
+    const { source } = buildProgram('mapbox-proj4')
     // Mapbox drives mercator/globe from a single program: the mix() endpoint is
     // chosen by u_globe_transition, so a mercator map is transition=1 here.
     expect(source.vertex).toContain('u_globe_transition')
@@ -166,7 +144,7 @@ describe('projection mode -> compiled vertex shader', () => {
     // per-region uploads in renderRegion become no-ops.
     for (const mode of ALL_MODES) {
       const { shaderProgram } = buildProgram(mode)
-      const usesEyeCoords = mode === 'maplibre-proj4' || mode === 'mapbox-proj4'
+      const usesEyeCoords = mode.endsWith('-proj4')
       expect(!!shaderProgram.eyeMatrixLoc).toBe(usesEyeCoords)
       expect(!!shaderProgram.anchorClipLoc).toBe(usesEyeCoords)
     }
@@ -191,12 +169,10 @@ describe('projection mode -> compiled vertex shader', () => {
     expect(direct.globeTransitionLoc).toBeNull()
     expect(direct.tileRenderLoc).toBeNull()
 
-    // The draped modes carry both, since one program serves the whole morph.
-    for (const mode of ['mapbox', 'mapbox-proj4'] as const) {
-      const draped = buildProgram(mode).shaderProgram
-      expect(draped.globeTransitionLoc).not.toBeNull()
-      expect(draped.tileRenderLoc).not.toBeNull()
-    }
+    // The draped mode carries both, since one program serves the whole morph.
+    const draped = buildProgram('mapbox-proj4').shaderProgram
+    expect(draped.globeTransitionLoc).not.toBeNull()
+    expect(draped.tileRenderLoc).not.toBeNull()
   })
 })
 
@@ -244,18 +220,16 @@ describe('applyProjectionUniforms', () => {
   const uploadFor = (gl: ReturnType<typeof createRecordingGl>, name: string) =>
     gl.calls.find((call) => call.args[0] === name)
 
-  it('routes maplibre modes to the projectTile uniforms', () => {
-    for (const mode of [
-      'maplibre',
-      'maplibre-proj4',
-      'maplibre-ecef',
-    ] as const) {
+  it('routes maplibre modes to the maplibre projection uniforms', () => {
+    for (const mode of ['maplibre-proj4', 'maplibre-ecef'] as const) {
       const { gl } = apply(mode)
       expect(uploadFor(gl, 'u_projection_matrix')?.args[1]).toEqual(
         new Float32Array(MATRIX)
       )
       expect(uploadFor(gl, 'u_projection_fallback_matrix')).toBeDefined()
       expect(uploadFor(gl, 'u_projection_transition')?.args[1]).toBe(0.6)
+      // Only the prelude's projectTile() reads it, and no variant calls that.
+      expect(uploadFor(gl, 'u_projection_tile_mercator_coords')).toBeUndefined()
       // Mapbox's `matrix` does not exist in these programs; uploading it would
       // mean the provider detection upstream went wrong.
       expect(uploadFor(gl, 'matrix')).toBeUndefined()
@@ -266,22 +240,20 @@ describe('applyProjectionUniforms', () => {
   it('uploads nothing for maplibre when projection data is absent', () => {
     // Legacy MapLibre without a prelude has no projection data; a partial
     // upload would leave stale matrices from the previous frame in place.
-    const { gl } = apply('maplibre', { withProjectionData: false })
+    const { gl } = apply('maplibre-ecef', { withProjectionData: false })
     expect(gl.calls).toHaveLength(0)
   })
 
-  it('routes mapbox modes to the matrix and globe uniforms', () => {
-    for (const mode of ['mapbox', 'mapbox-proj4'] as const) {
-      const { gl } = apply(mode)
-      expect(uploadFor(gl, 'matrix')?.args[1]).toEqual(new Float32Array(MATRIX))
-      expect(uploadFor(gl, 'u_globe_to_merc')?.args[1]).toBe(GLOBE_TO_MERC)
-      expect(uploadFor(gl, 'u_globe_transition')?.args[1]).toBe(0.25)
-      expect(uploadFor(gl, 'u_projection_matrix')).toBeUndefined()
-    }
+  it('routes the draped mapbox mode to the matrix and globe uniforms', () => {
+    const { gl } = apply('mapbox-proj4')
+    expect(uploadFor(gl, 'matrix')?.args[1]).toEqual(new Float32Array(MATRIX))
+    expect(uploadFor(gl, 'u_globe_to_merc')?.args[1]).toBe(GLOBE_TO_MERC)
+    expect(uploadFor(gl, 'u_globe_transition')?.args[1]).toBe(0.25)
+    expect(uploadFor(gl, 'u_projection_matrix')).toBeUndefined()
   })
 
   it('defaults a missing mapbox transition to mercator', () => {
-    const { gl } = apply('mapbox', { withMapbox: false })
+    const { gl } = apply('mapbox-proj4', { withMapbox: false })
     expect(uploadFor(gl, 'u_globe_transition')?.args[1]).toBe(1)
   })
 
@@ -298,20 +270,18 @@ describe('applyProjectionUniforms', () => {
     expect(uploadFor(gl, 'matrix')?.args[1]).toEqual(new Float32Array(MATRIX))
   })
 
-  it('never swaps in the ECEF clip matrix on the draped mapbox modes', () => {
-    for (const mode of ['mapbox', 'mapbox-proj4'] as const) {
-      const { gl } = apply(mode)
-      expect(uploadFor(gl, 'matrix')?.args[1]).not.toBe(ECEF_CLIP)
-    }
+  it('never swaps in the ECEF clip matrix on the draped mapbox mode', () => {
+    const { gl } = apply('mapbox-proj4')
+    expect(uploadFor(gl, 'matrix')?.args[1]).not.toBe(ECEF_CLIP)
   })
 
   it('flags tile rendering so the shader takes its flat branch', () => {
     // renderToTile draws into a flat tile texture that Mapbox then drapes; the
     // shader must not apply the globe projection a second time.
-    const draped = apply('mapbox', { isGlobeTileRender: true })
+    const draped = apply('mapbox-proj4', { isGlobeTileRender: true })
     expect(uploadFor(draped.gl, 'u_tile_render')?.args[1]).toBe(1)
 
-    const direct = apply('mapbox', { isGlobeTileRender: false })
+    const direct = apply('mapbox-proj4', { isGlobeTileRender: false })
     expect(uploadFor(direct.gl, 'u_tile_render')?.args[1]).toBe(0)
   })
 })

@@ -39,23 +39,23 @@ const FAKE_SHADER_DATA: ShaderData = {
 describe('createVertexShader — structure', () => {
   it('emits a #version 300 es header', () => {
     const src = createVertexShader({
-      inputSpace: 'mercator',
+      inputSpace: 'wgs84',
       projection: 'maplibre',
       shaderData: FAKE_SHADER_DATA,
     })
     expect(src.startsWith('#version 300 es')).toBe(true)
   })
 
-  it('maplibre mercator uses projectTile and the maplibre prelude', () => {
+  it('maplibre wgs84 uses the maplibre prelude and the eye-coords output', () => {
     const src = createVertexShader({
-      inputSpace: 'mercator',
+      inputSpace: 'wgs84',
       projection: 'maplibre',
       shaderData: FAKE_SHADER_DATA,
     })
-    expect(src).toContain('gl_Position = projectTile(merc);')
     expect(src).toContain('MAPLIBRE_PRELUDE')
     expect(src).toContain('#define ZARR_TEST 1')
     expect(src).toContain('uniform float scale;')
+    expect(src).toContain('gl_Position = u_anchor_clip + deltaClip;')
   })
 
   it('wgs84 input space uses eye-coords mercator deltas', () => {
@@ -74,7 +74,7 @@ describe('createVertexShader — structure', () => {
 
   it('mapbox globe (non-direct) includes the mercator-Y->lat helper', () => {
     const src = createVertexShader({
-      inputSpace: 'mercator',
+      inputSpace: 'wgs84',
       projection: 'mapbox',
     })
     expect(src).toContain('mercatorYToLatRad')
@@ -106,25 +106,22 @@ describe('createVertexShader — structure', () => {
   // its mesh behind the camera (w <= 0). The GPU clips that part only if
   // gl_Position still carries w; divided in the shader, it comes back as
   // streaks and misplaced triangles across the screen.
-  it.each([
-    ['mercator', 'matrix * vec4(merc, 0.0, 1.0)'],
-    ['wgs84', 'u_anchor_clip + deltaClip'],
-  ] as const)(
-    'mapbox %s leaves the flat endpoint undivided for the GPU to clip',
-    (inputSpace, flatClip) => {
-      const src = createVertexShader({ inputSpace, projection: 'mapbox' })
-      const flatBranch = src.match(
-        /if \(u_tile_render == 1 \|\| u_globe_transition >= 0\.999999\) \{([^}]*)\}/
-      )
-      expect(flatBranch).not.toBeNull()
-      expect(flatBranch![1]).toContain(`gl_Position = ${flatClip};`)
-      expect(flatBranch![1]).not.toContain('/')
-    }
-  )
+  it('mapbox wgs84 leaves the flat endpoint undivided for the GPU to clip', () => {
+    const src = createVertexShader({
+      inputSpace: 'wgs84',
+      projection: 'mapbox',
+    })
+    const flatBranch = src.match(
+      /if \(u_tile_render == 1 \|\| u_globe_transition >= 0\.999999\) \{([^}]*)\}/
+    )
+    expect(flatBranch).not.toBeNull()
+    expect(flatBranch![1]).toContain('gl_Position = u_anchor_clip + deltaClip;')
+    expect(flatBranch![1]).not.toContain('/')
+  })
 
   it('throws when a maplibre variant is missing shaderData', () => {
     expect(() =>
-      createVertexShader({ inputSpace: 'mercator', projection: 'maplibre' })
+      createVertexShader({ inputSpace: 'wgs84', projection: 'maplibre' })
     ).toThrow(/shaderData required/)
     expect(() =>
       createVertexShader({ inputSpace: 'wgs84-direct', projection: 'maplibre' })

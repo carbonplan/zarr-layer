@@ -2077,7 +2077,6 @@ export class RegionRenderer {
       context.shaderData,
       context.customShaderConfig,
       useMapbox,
-      useWgs84 || useDirectEcef,
       useDirectEcef
     )
 
