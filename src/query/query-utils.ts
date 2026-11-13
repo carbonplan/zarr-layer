@@ -498,15 +498,18 @@ function buildScanlineTableForRings(
 }
 
 /**
- * Union two sets of scanline crossing pairs.
+ * Union sets of scanline crossing pairs.
  * Each input is a sorted array where consecutive pairs (0-1, 2-3, ...) define filled intervals.
- * Returns a new sorted crossing array whose pairs represent the union of both interval sets.
+ * Returns a new sorted crossing array whose pairs represent the union of all interval sets.
  */
-function unionScanlineIntervals(a: number[], b: number[]): number[] {
-  // Convert crossing pairs to [start, end] intervals
+function unionScanlineIntervals(sets: number[][]): number[] {
   const intervals: [number, number][] = []
-  for (let i = 0; i < a.length - 1; i += 2) intervals.push([a[i], a[i + 1]])
-  for (let i = 0; i < b.length - 1; i += 2) intervals.push([b[i], b[i + 1]])
+  for (const set of sets) {
+    for (let i = 0; i < set.length - 1; i += 2) {
+      intervals.push([set[i], set[i + 1]])
+    }
+  }
+  if (intervals.length === 0) return []
 
   // Sort by start
   intervals.sort((x, y) => x[0] - y[0])
@@ -560,18 +563,17 @@ export function buildScanlineTable(
   )
   if (perPolygon.length === 1) return perPolygon[0]
 
-  // Merge: collect all rows, union their interval sets
-  const merged = new Map<number, number[]>()
+  const byRow = new Map<number, number[][]>()
   for (const table of perPolygon) {
     for (const [row, crossings] of table) {
-      // Convert crossing pairs to intervals, then merge with existing
-      const existing = merged.get(row)
-      if (!existing) {
-        merged.set(row, crossings)
-      } else {
-        merged.set(row, unionScanlineIntervals(existing, crossings))
-      }
+      const sets = byRow.get(row)
+      if (sets) sets.push(crossings)
+      else byRow.set(row, [crossings])
     }
+  }
+  const merged = new Map<number, number[]>()
+  for (const [row, sets] of byRow) {
+    merged.set(row, sets.length === 1 ? sets[0] : unionScanlineIntervals(sets))
   }
   return merged
 }

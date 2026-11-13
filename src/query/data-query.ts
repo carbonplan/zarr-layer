@@ -18,6 +18,7 @@ import {
   type DimensionValuesCache,
 } from '../selector-resolution'
 import { normalizeSelector } from '../zarr-utils'
+import { contiguousBandRange, splitBands } from '../region-fetcher'
 import { wrapError } from '../errors'
 import {
   queryRegion,
@@ -47,6 +48,12 @@ import {
   resolveValueTransform,
   type ValueTransform,
 } from '../value-transform'
+import {
+  QUERY_MAX_CONCURRENT_READS,
+  createReadLimiter,
+  runAdmitted,
+  type ReadLimiter,
+} from './read-limiter'
 import type {
   AreaQueryGeometry,
   NestedValues,
@@ -98,118 +105,187 @@ export type QueryContext = {
   fillValue: number | null
 }
 
-/**
- * Unified method to fetch query data for either point or region queries.
- * Handles multi-value dimensions and channel combinations. Values come back
- * transformed, with missing values as NaN.
- */
-export async function fetchQueryData(
-  context: QueryContext,
-  level: QueryLevelSnapshot,
-  selector: NormalizedSelector,
-  spatialQuery: {
-    minX: number
-    maxX: number
-    minY: number
-    maxY: number
-  },
-  transform: ValueTransform,
-  signal?: AbortSignal
-): Promise<{
+type FetchedWindow = {
   data: Float64Array
   width: number
   height: number
   channels: number
   channelLabels: (string | number)[][]
   multiValueDimNames: string[]
-}> {
+}
+
+/**
+ * Everything one query's windows share: the selector resolved once, the
+ * level and transform it reads with, and one limiter over all of its reads.
+ */
+type QueryReader = {
+  level: QueryLevelSnapshot
+  transform: ValueTransform
+  signal?: AbortSignal
+  limiter: ReadLimiter
+  baseSliceArgs: (number | zarr.Slice)[]
+  multiValueDims: Awaited<
+    ReturnType<typeof buildSliceArgsForSelector>
+  >['multiValueDims']
+  channelCombinations: number[][]
+  channelLabels: (string | number)[][]
+  multiValueDimNames: string[]
+}
+
+// Only typed numeric arrays split into band views; bool arrays are read band
+// by band.
+const SPLITTABLE_DTYPES = new Set<string>([
+  'int8',
+  'uint8',
+  'int16',
+  'uint16',
+  'int32',
+  'uint32',
+  'int64',
+  'uint64',
+  'float16',
+  'float32',
+  'float64',
+])
+
+function rethrowReadError(err: unknown): never {
+  if (err instanceof DOMException && err.name === 'AbortError') throw err
+  // Propagated, not swallowed: a read that failed is not a region that holds
+  // no data, and returning empty here makes the two indistinguishable.
+  throw wrapError('[ZarrLayer] failed to read query data', err)
+}
+
+/** Resolve the query's non-spatial selection, which every window shares. */
+async function createQueryReader(
+  context: QueryContext,
+  level: QueryLevelSnapshot,
+  selector: NormalizedSelector,
+  transform: ValueTransform,
+  signal?: AbortSignal
+): Promise<QueryReader> {
   try {
-    const { sliceArgs: baseSliceArgs, multiValueDims } =
-      await buildSliceArgsForSelector(
-        {
-          zarrStore: context.zarrStore,
-          dimIndices: context.zarrStore.describe().dimIndices,
-          levels: context.levels,
-          isMultiscale: context.isMultiscale,
-          dimensionValues: context.dimensionValues,
-          coordLevelIndex: context.coordLevelIndex,
-          warnedDimensions: context.warnedDimensions,
-        },
-        selector,
-        {
-          includeSpatialSlices: false,
-          trackMultiValue: true,
-          queryLabelling: true,
-          spatialBounds: spatialQuery,
-          array: level.zarrArray,
-        }
-      )
-
-    const {
-      combinations: channelCombinations,
-      labelCombinations: channelLabelCombinations,
-    } = buildChannelCombinations(multiValueDims)
-    const numChannels = channelCombinations.length || 1
-    const multiValueDimNames = multiValueDims.map((d) => d.dimName)
-    const getOpts = signal ? { signal } : undefined
-    const fetchWidth = spatialQuery.maxX - spatialQuery.minX
-    const fetchHeight = spatialQuery.maxY - spatialQuery.minY
-
-    if (numChannels === 1) {
-      const result = (await zarr.get(
-        level.zarrArray,
-        baseSliceArgs,
-        getOpts
-      )) as { data: ArrayLike<number> }
-      return {
-        data: decodeValues(
-          result.data,
-          transform,
-          new Float64Array(result.data.length)
-        ),
-        width: fetchWidth,
-        height: fetchHeight,
-        channels: 1,
-        channelLabels: channelLabelCombinations,
-        multiValueDimNames,
+    const { sliceArgs, multiValueDims } = await buildSliceArgsForSelector(
+      {
+        zarrStore: context.zarrStore,
+        dimIndices: context.zarrStore.describe().dimIndices,
+        levels: context.levels,
+        isMultiscale: context.isMultiscale,
+        dimensionValues: context.dimensionValues,
+        coordLevelIndex: context.coordLevelIndex,
+        warnedDimensions: context.warnedDimensions,
+      },
+      selector,
+      {
+        includeSpatialSlices: false,
+        trackMultiValue: true,
+        queryLabelling: true,
+        array: level.zarrArray,
       }
-    }
-
-    const pixelCount = fetchWidth * fetchHeight
-    const packedData = new Float64Array(pixelCount * numChannels)
-    const band = new Float64Array(pixelCount)
-    for (let c = 0; c < numChannels; c++) {
-      const sliceArgs = [...baseSliceArgs]
-      const combo = channelCombinations[c]
-      for (let i = 0; i < multiValueDims.length; i++) {
-        sliceArgs[multiValueDims[i].dimIndex] = combo[i]
-      }
-
-      const bandData = (await zarr.get(
-        level.zarrArray,
-        sliceArgs,
-        getOpts
-      )) as { data: ArrayLike<number> }
-      decodeValues(bandData.data, transform, band)
-      for (let pixIdx = 0; pixIdx < pixelCount; pixIdx++) {
-        packedData[pixIdx * numChannels + c] = band[pixIdx]
-      }
-    }
-
+    )
+    const { combinations, labelCombinations } =
+      buildChannelCombinations(multiValueDims)
     return {
-      data: packedData,
-      width: fetchWidth,
-      height: fetchHeight,
-      channels: numChannels,
-      channelLabels: channelLabelCombinations,
-      multiValueDimNames,
+      level,
+      transform,
+      signal,
+      limiter: createReadLimiter(QUERY_MAX_CONCURRENT_READS, signal),
+      baseSliceArgs: sliceArgs,
+      multiValueDims,
+      channelCombinations: combinations,
+      channelLabels: labelCombinations,
+      multiValueDimNames: multiValueDims.map((d) => d.dimName),
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err
-    // Propagated, not swallowed: a read that failed is not a region that holds
-    // no data, and returning empty here makes the two indistinguishable.
-    throw wrapError('[ZarrLayer] failed to read query data', err)
+    rethrowReadError(err)
   }
+}
+
+/**
+ * Read one pixel window for every channel. Values come back transformed,
+ * with missing values as NaN, packed pixel by pixel with channels innermost.
+ *
+ * Every read is queued on the limiter before this returns, which is what
+ * lets `runAdmitted` hold back later windows until these have started.
+ */
+function readWindow(
+  reader: QueryReader,
+  context: QueryContext,
+  rect: PixelRect
+): Promise<FetchedWindow> {
+  const { level, transform, limiter, multiValueDims } = reader
+  const { dimIndices } = context.zarrStore.describe()
+  const sliceArgs = [...reader.baseSliceArgs]
+  if (dimIndices.lon) {
+    sliceArgs[dimIndices.lon.index] = zarr.slice(rect.minX, rect.maxX)
+  }
+  if (dimIndices.lat) {
+    sliceArgs[dimIndices.lat.index] = zarr.slice(rect.minY, rect.maxY)
+  }
+  const getOpts = reader.signal ? { signal: reader.signal } : undefined
+  const read = (args: (number | zarr.Slice)[]) =>
+    limiter.run(() => zarr.get(level.zarrArray, args, getOpts))
+
+  const width = rect.maxX - rect.minX
+  const height = rect.maxY - rect.minY
+  const numChannels = reader.channelCombinations.length || 1
+  const fetched = (data: Float64Array): FetchedWindow => ({
+    data,
+    width,
+    height,
+    channels: numChannels,
+    channelLabels: reader.channelLabels,
+    multiValueDimNames: reader.multiValueDimNames,
+  })
+
+  if (numChannels === 1) {
+    return read(sliceArgs).then((result) => {
+      const { data } = result as { data: ArrayLike<number> }
+      return fetched(
+        decodeValues(data, transform, new Float64Array(data.length))
+      )
+    }, rethrowReadError)
+  }
+
+  const pixelCount = width * height
+  let packed: Float64Array | null = null
+  let band: Float64Array | null = null
+  const pack = (data: ArrayLike<number>, c: number) => {
+    packed ??= new Float64Array(pixelCount * numChannels)
+    band ??= new Float64Array(pixelCount)
+    decodeValues(data, transform, band)
+    for (let pixIdx = 0; pixIdx < pixelCount; pixIdx++) {
+      packed[pixIdx * numChannels + c] = band[pixIdx]
+    }
+  }
+
+  const range = SPLITTABLE_DTYPES.has(level.zarrArray.dtype)
+    ? contiguousBandRange(multiValueDims, sliceArgs, level.zarrArray.shape)
+    : null
+  let reads: Promise<unknown>
+  if (range) {
+    const rangeArgs = [...sliceArgs]
+    rangeArgs[range.dimIndex] = zarr.slice(
+      range.start,
+      range.start + numChannels
+    )
+    reads = read(rangeArgs).then((result) => {
+      const bands = splitBands(result as Parameters<typeof splitBands>[0])
+      bands.forEach(pack)
+    })
+  } else {
+    reads = Promise.all(
+      reader.channelCombinations.map((combo, c) => {
+        const channelArgs = [...sliceArgs]
+        for (let i = 0; i < multiValueDims.length; i++) {
+          channelArgs[multiValueDims[i].dimIndex] = combo[i]
+        }
+        return read(channelArgs).then((result) =>
+          pack((result as { data: ArrayLike<number> }).data, c)
+        )
+      })
+    )
+  }
+  return reads.then(() => fetched(packed!), rethrowReadError)
 }
 
 /** Query data for point or region geometries. */
@@ -281,22 +357,34 @@ export async function queryData(
     )
   }
 
-  // Closure for running a single pixel-bounds strip query.
+  // Run pixel-bounds strip queries, reading every strip under one limiter.
   // Captures request-scoped locals (not instance state) to avoid races
   // when queryData is called concurrently on the same instance.
-  const runStrip = async (
+  const runStrips = async (
     geom: AreaQueryGeometry,
-    pixelBounds: PixelRect,
-    opts?: QueryOptions
-  ): Promise<QueryResult> => {
-    const fetched = await fetchQueryData(
+    strips: PixelRect[]
+  ): Promise<QueryResult[]> => {
+    const reader = await createQueryReader(
       context,
       level,
       normalizedSelector,
-      pixelBounds,
       transform,
-      opts?.signal
+      options?.signal
     )
+    return runAdmitted(reader.limiter, strips, async (pixelBounds) =>
+      resultForStrip(
+        geom,
+        pixelBounds,
+        await readWindow(reader, context, pixelBounds)
+      )
+    )
+  }
+
+  const resultForStrip = (
+    geom: AreaQueryGeometry,
+    pixelBounds: PixelRect,
+    fetched: FetchedWindow
+  ): QueryResult => {
     const subsetSourceBounds = pixelRectToSourceBounds(
       pixelBounds,
       sourceBounds,
@@ -320,7 +408,7 @@ export async function queryData(
       fetched.channelLabels,
       fetched.multiValueDimNames,
       context.latIsAscending,
-      opts,
+      options,
       desc.dimIndices,
       context.projection.toWGS84 ?? undefined
     )
@@ -337,7 +425,8 @@ export async function queryData(
       context.projection.toWGS84 ?? undefined
     )
     if (!pixelBounds) return emptyResult()
-    return runStrip(geom, pixelBounds, options)
+    const [result] = await runStrips(geom, [pixelBounds])
+    return result
   }
 
   const { geometry: processedGeometry, bbox: wrappedBbox } =
@@ -407,20 +496,18 @@ export async function queryData(
     context.latIsAscending,
     context.projection.toWGS84 ?? undefined
   )
-  const westResult = spans.west
-    ? await runStrip(processedGeometry, spans.west, options)
-    : null
-  const eastResult = spans.east
-    ? await runStrip(processedGeometry, spans.east, options)
-    : null
+  // A side has no strip only when the wrapped bbox produced no span there; a
+  // strip that failed to read threw rather than coming back empty.
+  const strips = [spans.west, spans.east].filter(
+    (span): span is PixelRect => !!span
+  )
+  if (strips.length === 0) return emptyResult()
+  const stripResults = await runStrips(processedGeometry, strips)
 
-  // A strip is null only when the wrapped bbox produced no span on that side;
-  // a strip that failed to read threw rather than coming back empty.
-  if (!westResult && !eastResult) return emptyResult()
-  if (!westResult || !eastResult) return (westResult ?? eastResult)!
-
+  // West-strip pixels come first, then east-strip pixels; consumers index the
+  // parallel coordinate arrays by position, not by grid layout.
   const { yDim, xDim } = findSpatialDimNames(desc.dimensions, desc.dimIndices)
-  return mergeQueryResults(westResult, eastResult, context.variable, yDim, xDim)
+  return concatQueryResults(stripResults, context.variable, [yDim, xDim])
 }
 
 /** Source-CRS extent of a pixel rectangle within a level. */
@@ -546,19 +633,18 @@ async function queryLineString(
   const runs = groupCellsIntoRuns(cells, QUERY_LINE_RUN_MAX_PX)
   if (runs.length === 0) return emptyResult()
 
-  const runResults: QueryResult[] = []
-  for (const run of runs) {
-    if (signal?.aborted) {
-      throw new DOMException('The operation was aborted.', 'AbortError')
-    }
-    const fetched = await fetchQueryData(
-      context,
-      level,
-      selector,
-      run.rect,
-      transform,
-      signal
-    )
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const reader = await createQueryReader(
+    context,
+    level,
+    selector,
+    transform,
+    signal
+  )
+  const runResults = await runAdmitted(reader.limiter, runs, async (run) => {
+    const fetched = await readWindow(reader, context, run.rect)
     const builder = createResultBuilder({
       variable: context.variable,
       selector,
@@ -592,9 +678,8 @@ async function queryLineString(
     }
     const result = builder.buildResult()
     result.coordinates[distanceKey] = distances
-
-    runResults.push(result)
-  }
+    return result
+  })
 
   return concatQueryResults(runResults, context.variable, [
     yDim,
@@ -674,81 +759,6 @@ function concatValues(parts: QueryDataValues[]): QueryDataValues {
         configurable: true,
       })
     }
-  }
-  return result
-}
-
-/**
- * Merge two QueryResult objects from west and east strips.
- *
- * Ordering: west-strip pixels first, then east-strip pixels. This does NOT
- * preserve row-major scan order. The QueryResult contract provides parallel
- * coordinate arrays so consumers index by position, not implicit grid layout.
- *
- * Spatial coordinate arrays (yDim, xDim) are concatenated.
- * Non-spatial coordinate arrays are taken from the first result unchanged.
- */
-export function mergeQueryResults(
-  a: QueryResult,
-  b: QueryResult,
-  variable: string,
-  yDim: string,
-  xDim: string
-): QueryResult {
-  const spatialKeys = new Set([yDim, xDim])
-
-  // Merge coordinates: concatenate spatial, take first for non-spatial
-  const coordinates: Record<string, (number | string)[]> = {}
-  for (const key of Object.keys(a.coordinates)) {
-    coordinates[key] = spatialKeys.has(key)
-      ? [...a.coordinates[key], ...b.coordinates[key]]
-      : a.coordinates[key]
-  }
-
-  const aVals = a[variable] as QueryDataValues
-  const bVals = b[variable] as QueryDataValues
-  let merged: QueryDataValues
-  if (Array.isArray(aVals) && Array.isArray(bVals)) {
-    merged = [...aVals, ...bVals]
-  } else if (!Array.isArray(aVals) && !Array.isArray(bVals)) {
-    merged = mergeNestedValues(aVals as NestedValues, bVals as NestedValues)
-  } else {
-    merged = aVals // Mismatched types: take first
-  }
-
-  return { [variable]: merged, dimensions: a.dimensions, coordinates }
-}
-
-/** Recursively merge two NestedValues objects by concatenating leaf arrays. */
-export function mergeNestedValues(
-  a: NestedValues,
-  b: NestedValues
-): NestedValues {
-  const result: NestedValues = {}
-  for (const key of Object.keys(a)) {
-    const aVal = a[key]
-    const bVal = b[key]
-    if (Array.isArray(aVal) && Array.isArray(bVal)) {
-      result[key] = [...aVal, ...bVal]
-    } else if (
-      aVal &&
-      bVal &&
-      !Array.isArray(aVal) &&
-      !Array.isArray(bVal) &&
-      typeof aVal === 'object' &&
-      typeof bVal === 'object'
-    ) {
-      result[key] = mergeNestedValues(
-        aVal as NestedValues,
-        bVal as NestedValues
-      )
-    } else {
-      result[key] = aVal
-    }
-  }
-  // Include keys only in b
-  for (const key of Object.keys(b)) {
-    if (!Object.prototype.hasOwnProperty.call(result, key)) result[key] = b[key]
   }
   return result
 }
