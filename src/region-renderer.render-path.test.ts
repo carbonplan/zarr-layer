@@ -100,7 +100,7 @@ function seedRegion(renderer: RegionRenderer): RegionState {
 
   const cache = (renderer as unknown as Seam).regionCache
   cache.set(region.key, region)
-  cache.rebuildProtection([region.key], { retainKeysNotMatching: '' })
+  cache.rebuildProtection([region.key])
   return region
 }
 
@@ -111,7 +111,6 @@ function seedRegion(renderer: RegionRenderer): RegionState {
 function stubRenderer(gl: ReturnType<typeof createRecordingGl>) {
   const requests: Array<{
     useMapbox: boolean
-    useWgs84: boolean
     useDirectEcef: boolean
   }> = []
   let program: ShaderProgram | null = null
@@ -122,18 +121,13 @@ function stubRenderer(gl: ReturnType<typeof createRecordingGl>) {
       shaderData: unknown,
       customShaderConfig: unknown,
       useMapbox = false,
-      useWgs84 = false,
       useDirectEcef = false
     ) => {
-      requests.push({ useMapbox, useWgs84, useDirectEcef })
+      requests.push({ useMapbox, useDirectEcef })
       const built = createShaderProgram(gl, {
         fragmentShaderSource: maplibreFragmentShaderSource,
         shaderData: FAKE_SHADER_DATA,
-        projectionMode: resolveProjectionMode(
-          useMapbox,
-          useWgs84,
-          useDirectEcef
-        ),
+        projectionMode: resolveProjectionMode(useMapbox, useDirectEcef),
       })
       program = built.shaderProgram
       return built.shaderProgram

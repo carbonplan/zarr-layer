@@ -13,7 +13,11 @@ import type {
 } from './types'
 import { normalizeLongitudeExtent, type XYLimits } from './map-utils'
 import { WEB_MERCATOR_EXTENT } from './constants'
-import { identifyDimensionIndices, resolveOpenFunc } from './zarr-utils'
+import {
+  identifyDimensionIndices,
+  resolveOpenFunc,
+  toCoordinateValues,
+} from './zarr-utils'
 import {
   parseGeoZarrAttrs,
   parseLayoutItemSpatial,
@@ -352,10 +356,8 @@ export class ZarrStore {
         try {
           const coordPath = `${this.levelAssets[0]}/${key}`
           const coordArray = await this._getArray(coordPath)
-          const chunk = await coordArray.getChunk([0])
-          this.coordinates[key] = Array.from(
-            chunk.data as ArrayLike<number | string>
-          )
+          const { data } = await zarr.get(coordArray)
+          this.coordinates[key] = toCoordinateValues(data)
         } catch (err) {
           console.warn(`Failed to load coordinate array for '${key}':`, err)
         }
@@ -387,16 +389,6 @@ export class ZarrStore {
       latIsAscending: this.latIsAscending,
       proj4: this.proj4,
     }
-  }
-
-  async getChunk(
-    level: string,
-    chunkIndices: number[],
-    options?: { signal?: AbortSignal }
-  ): Promise<zarr.Chunk<zarr.DataType>> {
-    const key = `${level}/${this.variable}`
-    const array = await this._getArray(key)
-    return array.getChunk(chunkIndices, options)
   }
 
   async getLevelArray(
@@ -902,6 +894,9 @@ export class ZarrStore {
     }
     if (typeof value === 'number') {
       return value
+    }
+    if (typeof value === 'bigint') {
+      return Number(value)
     }
     return null
   }

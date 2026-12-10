@@ -175,7 +175,7 @@ layer.setUniforms({ u_weight: 1.5 }) // no-op unless layer has customFrag
 
 ### throttling rapid selector changes
 
-`setSelector` is synchronous and kicks off a fetch on every call. For UIs that fire rapid updates (e.g. dragging a time slider), debounce the value on your side before handing it to the layer so you aren't firing one abort-cancelled fetch per pointer event.
+`setSelector` does not debounce: every call starts a fetch right away. For UIs that fire rapid updates (e.g. dragging a time slider), debounce the value on your side before handing it to the layer so you aren't firing one abort-cancelled fetch per pointer event.
 
 ## selectors
 
@@ -232,6 +232,8 @@ A non-empty array value nests the result by label, whatever its length: `{ time:
 | ------------------- | ------------------------------------------------------------- |
 | `'value'` (default) | Matches exact value in coordinate array (throws if not found) |
 | `'index'`           | Uses value directly as array index                            |
+
+A dimension with no coordinate array, or one that cannot be read, has nothing to match against, so a number given for it is used as the index.
 
 ## custom shaders and uniforms
 

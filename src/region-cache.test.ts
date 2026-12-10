@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
   MAX_CACHED_REGIONS,
-  MIN_CACHED_REGIONS,
   RegionCache,
   estimateRegionBytes,
   regionByteLength,
@@ -11,12 +10,13 @@ import {
   isRegionCpuReady,
   isRegionGpuReady,
   makeRegionKey,
+  releaseRegionTextures,
 } from './region-cache'
 import type { RegionState } from './region-state'
 import { bandTextureKey } from './render-helpers'
 
 /**
- * Contract tests for the region cache: FIFO eviction under a hard cap,
+ * Contract tests for the region cache: LRU eviction under a hard cap,
  * viewport-driven protection, and GL resource disposal. Protection semantics
  * pin the eviction fix (PR #75 review): the protected set is rebuilt from the
  * current viewport each update, never accumulated, so panning at a fixed zoom
@@ -114,12 +114,23 @@ describe('isRegionGpuReady', () => {
     expect(isRegionGpuReady(r)).toBe(true)
   })
 
-  it('is false for an uploaded region whose data was dropped', () => {
+  it('stays drawable once the upload has released the data', () => {
     const r = cpuReadyRegion()
     r.textureUploaded = true
     r.geometryUploaded = true
     r.data = null
+    expect(isRegionGpuReady(r)).toBe(true)
+  })
+
+  it('is false once a failed refetch releases the texture too', () => {
+    const r = cpuReadyRegion()
+    r.texture = {} as WebGLTexture
+    r.textureUploaded = true
+    r.geometryUploaded = true
+    r.data = null
+    releaseRegionTextures(fakeGl(), r)
     expect(isRegionGpuReady(r)).toBe(false)
+    expect(hasRegionData(r)).toBe(false)
   })
 
   it('requires the band textures a custom shader will sample', () => {
@@ -170,6 +181,13 @@ describe('hasRegionData', () => {
     r.bandTextureKey = bandTextureKey(['a'])
     expect(hasRegionData(r)).toBe(true)
   })
+
+  it('treats an uploaded main texture as the region data', () => {
+    const r = region(0, 0, 0)
+    r.texture = {} as WebGLTexture
+    r.textureUploaded = true
+    expect(hasRegionData(r)).toBe(true)
+  })
 })
 
 describe('disposeRegion', () => {
@@ -190,33 +208,33 @@ describe('disposeRegion', () => {
 
 describe('RegionCache.evict', () => {
   it('prunes oldest-first down to the cap', () => {
-    const cache = new RegionCache()
-    const keys = fill(cache, MIN_CACHED_REGIONS + 10)
+    const cache = new RegionCache({ maxRegions: 20 })
+    const keys = fill(cache, 30)
     cache.evict(fakeGl())
 
-    expect(cache.size).toBe(MIN_CACHED_REGIONS)
+    expect(cache.size).toBe(20)
     // The 10 oldest (insertion order) are gone; the newest all survive.
     for (const key of keys.slice(0, 10)) expect(cache.get(key)).toBeUndefined()
     for (const key of keys.slice(10)) expect(cache.get(key)).toBeDefined()
   })
 
   it('skips protected regions and evicts the oldest unprotected instead', () => {
-    const cache = new RegionCache()
-    const keys = fill(cache, MIN_CACHED_REGIONS + 5)
-    cache.rebuildProtection(keys.slice(0, 5), { retainKeysNotMatching: '' })
+    const cache = new RegionCache({ maxRegions: 20 })
+    const keys = fill(cache, 25)
+    cache.rebuildProtection(keys.slice(0, 5))
     cache.evict(fakeGl())
 
-    expect(cache.size).toBe(MIN_CACHED_REGIONS)
+    expect(cache.size).toBe(20)
     for (const key of keys.slice(0, 5)) expect(cache.get(key)).toBeDefined()
     for (const key of keys.slice(5, 10)) expect(cache.get(key)).toBeUndefined()
   })
 
   it('stops when every region is protected (low-zoom safety valve)', () => {
-    const cache = new RegionCache()
-    const keys = fill(cache, MIN_CACHED_REGIONS + 20)
-    cache.rebuildProtection(keys, { retainKeysNotMatching: '' })
+    const cache = new RegionCache({ maxRegions: 20 })
+    const keys = fill(cache, 40)
+    cache.rebuildProtection(keys)
     cache.evict(fakeGl())
-    expect(cache.size).toBe(MIN_CACHED_REGIONS + 20)
+    expect(cache.size).toBe(40)
   })
 
   it('prunes oldest-first down to the byte budget', () => {
@@ -226,7 +244,8 @@ describe('RegionCache.evict', () => {
       cache.get(key)!.bandData.set('a', new Float32Array(256))
     }
     // 10 regions of 1 KB each against a 4 KB budget.
-    cache.evict(fakeGl(), { maxBytes: 4 * 1024 })
+    cache.limits.maxBytes = 4 * 1024
+    cache.evict(fakeGl())
 
     expect(cache.size).toBe(4)
     for (const key of keys.slice(0, 6)) expect(cache.get(key)).toBeUndefined()
@@ -237,7 +256,8 @@ describe('RegionCache.evict', () => {
     const cache = new RegionCache()
     const keys = fill(cache, 10)
     for (const key of keys) cache.get(key)!.bandTextureBytes = 1024
-    cache.evict(fakeGl(), { maxBytes: 4 * 1024 })
+    cache.limits.maxBytes = 4 * 1024
+    cache.evict(fakeGl())
     expect(cache.size).toBe(4)
   })
 
@@ -247,21 +267,22 @@ describe('RegionCache.evict', () => {
     for (const key of keys) {
       cache.get(key)!.bandData.set('a', new Float32Array(256))
     }
-    cache.rebuildProtection(keys, { retainKeysNotMatching: '' })
-    cache.evict(fakeGl(), { maxBytes: 1024 })
+    cache.rebuildProtection(keys)
+    cache.limits.maxBytes = 1024
+    cache.evict(fakeGl())
     expect(cache.size).toBe(4)
   })
 
-  it('keeps twice the wanted regions beyond the floor, up to the hard bound', () => {
+  it('keeps every region within the byte budget, up to the hard bound', () => {
     const cache = new RegionCache()
     const keys = fill(cache, 700)
-    cache.evict(fakeGl(), { wantedCount: 300 })
-    expect(cache.size).toBe(600)
-    for (const key of keys.slice(100)) expect(cache.get(key)).toBeDefined()
+    cache.evict(fakeGl())
+    expect(cache.size).toBe(700)
 
     fill(cache, MAX_CACHED_REGIONS, 1)
-    cache.evict(fakeGl(), { wantedCount: MAX_CACHED_REGIONS })
+    cache.evict(fakeGl())
     expect(cache.size).toBe(MAX_CACHED_REGIONS)
+    for (const key of keys) expect(cache.get(key)).toBeUndefined()
   })
 
   it('keeps protected regions past the region bound and the byte limit', () => {
@@ -272,17 +293,35 @@ describe('RegionCache.evict', () => {
     }
     // Wanted and retained fallbacks, oldest first, well past both limits.
     const kept = keys.slice(0, 250)
-    cache.rebuildProtection(kept, { retainKeysNotMatching: '' })
-    cache.evict(fakeGl(), { wantedCount: 200 })
+    cache.rebuildProtection(kept)
+    cache.evict(fakeGl())
 
     expect(cache.size).toBe(250)
     for (const key of kept) expect(cache.get(key)).toBeDefined()
   })
 
+  it('evicts the least recently used first, not the first created', () => {
+    const cache = new RegionCache({ maxRegions: 4 })
+    const keys = fill(cache, 5)
+    // The first region is used again after every later one was created.
+    cache.touch([keys[0]])
+    cache.evict(fakeGl())
+
+    expect(cache.get(keys[0])).toBeDefined()
+    expect(cache.get(keys[1])).toBeUndefined()
+  })
+
+  it('ignores touched keys the cache does not hold', () => {
+    const cache = new RegionCache()
+    const keys = fill(cache, 2)
+    cache.touch(['9:9,9', keys[0]])
+    expect([...cache.entries()].map(([key]) => key)).toEqual([keys[1], keys[0]])
+  })
+
   it('disposes GL resources on eviction', () => {
     const gl = fakeGl()
-    const cache = new RegionCache()
-    const keys = fill(cache, MIN_CACHED_REGIONS + 1)
+    const cache = new RegionCache({ maxRegions: 4 })
+    const keys = fill(cache, 5)
     const oldest = cache.get(keys[0])!
     oldest.texture = {} as WebGLTexture
     cache.evict(gl)
@@ -291,38 +330,27 @@ describe('RegionCache.evict', () => {
 })
 
 describe('region bytes', () => {
-  it('counts a single band doubling as the interleaved data once, and its texture', () => {
+  it('counts a single band doubling as the interleaved data once', () => {
     const r = region(0, 0, 0)
     const band = new Float32Array(256)
     r.bandData.set('a', band)
     r.data = band
     expect(regionByteLength(r)).toBe(1024)
-    r.textureBytes = 1024
-    expect(regionByteLength(r)).toBe(2048)
-    expect(
-      estimateRegionBytes({
-        pixels: 256,
-        bands: 1,
-        bytesPerValue: 4,
-        interleaved: true,
-      })
-    ).toBe(2048)
   })
 
-  it('estimates the bands, their interleaved copy and its texture', () => {
+  it('estimates the main texture alone, as the upload leaves it', () => {
     const r = region(0, 0, 0)
-    r.bandData.set('a', new Float32Array(256))
-    r.bandData.set('b', new Float32Array(256))
-    r.data = new Float32Array(512)
-    r.textureBytes = 2048
-    expect(
+    r.textureBytes = 256 * 4
+    const estimate = (bands: number) =>
       estimateRegionBytes({
         pixels: 256,
-        bands: 2,
+        bands,
         bytesPerValue: 4,
         interleaved: true,
       })
-    ).toBe(regionByteLength(r))
+    expect(estimate(1)).toBe(regionByteLength(r))
+    r.textureBytes = 256 * 2 * 4
+    expect(estimate(2)).toBe(regionByteLength(r))
   })
 
   it('estimates a band texture at its stored size alone', () => {
@@ -342,9 +370,9 @@ describe('region bytes', () => {
 describe('RegionCache.rebuildProtection', () => {
   it('replaces protection with the visible set when the level covers the viewport', () => {
     const cache = new RegionCache()
-    cache.rebuildProtection(['0:0,0', '1:5,5'], { retainKeysNotMatching: '' })
-    // Covered viewport: retain nothing from before (every key matches '').
-    cache.rebuildProtection(['1:1,1', '1:2,1'], { retainKeysNotMatching: '' })
+    cache.rebuildProtection(['0:0,0', '1:5,5'])
+    // Without `retain`, nothing from before is kept.
+    cache.rebuildProtection(['1:1,1', '1:2,1'])
 
     expect(cache.isProtected('1:1,1')).toBe(true)
     expect(cache.isProtected('1:2,1')).toBe(true)
@@ -354,10 +382,10 @@ describe('RegionCache.rebuildProtection', () => {
 
   it('retains cross-level fallback keys while the level is not covered', () => {
     const cache = new RegionCache()
-    cache.rebuildProtection(['0:0,0', '1:5,5'], { retainKeysNotMatching: '' })
+    cache.rebuildProtection(['0:0,0', '1:5,5'])
     // Now level 1 is current but not yet covering: keep other levels' keys,
     // drop level-1 keys that are no longer visible.
-    cache.rebuildProtection(['1:1,1'], { retainKeysNotMatching: '1:' })
+    cache.rebuildProtection(['1:1,1'], (key) => !key.startsWith('1:'))
 
     expect(cache.isProtected('1:1,1')).toBe(true)
     expect(cache.isProtected('0:0,0')).toBe(true) // other-level fallback kept
@@ -383,7 +411,7 @@ describe('RegionCache.releaseStale', () => {
     const stale = withData(cache, 0, 0)
     const shown = withData(cache, 1, 0)
     const current = withData(cache, 2, 1)
-    cache.rebuildProtection([shown.key], { retain: () => false })
+    cache.rebuildProtection([shown.key])
 
     cache.releaseStale(gl, 1)
 
@@ -401,7 +429,7 @@ describe('RegionCache.clear', () => {
     const cache = new RegionCache()
     const keys = fill(cache, 3)
     for (const key of keys) cache.get(key)!.texture = {} as WebGLTexture
-    cache.rebuildProtection(keys, { retainKeysNotMatching: '' })
+    cache.rebuildProtection(keys)
 
     cache.clear(gl)
     expect(cache.size).toBe(0)

@@ -28,7 +28,6 @@ import type {
   MapLike,
   NormalizedSelector,
   Selector,
-  Bounds,
   DimIndicesProps,
   ResolutionLevel,
 } from './types'
@@ -64,6 +63,8 @@ import {
   getRegionsInBounds,
   getRegionsInWorldBox,
   selectLevelForZoom,
+  setBounded,
+  type RegionBoxCache,
   type LonLatBounds,
   type RegionCoordinate,
 } from './region-math'
@@ -149,6 +150,12 @@ export interface TileRequest {
  */
 const MIN_VIEWPORT_TILES = 16
 const MAX_VIEWPORT_TILE_ZOOM = 24
+
+/**
+ * Tile plans kept, least recently used dropped first: tiles cut to a moving
+ * viewport make a new plan every frame, while the rest are reused.
+ */
+const MAX_TILE_REGION_PLANS = 4096
 
 const wrapLon = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180
 
@@ -332,6 +339,9 @@ export class RegionRenderer {
   private previousDrawnTiles: Map<string, TileRequest> = new Map()
   private drawnTilesRevision: number | null = null
   private tileRegionsMemo: Map<string, RegionCoordinate[]> = new Map()
+  // WGS84 boxes of each level's regions, which never move, so tiles cut to
+  // a moving viewport skip reprojecting them.
+  private regionBoxes: Map<number, RegionBoxCache> = new Map()
   // The level each tile of the current cover targets, by plan key, fitted
   // by the last selection so the whole cover fits the region budget;
   // planning reads it too.
@@ -546,22 +556,28 @@ export class RegionRenderer {
     this.levelMetadataFetched.add(levelIndex)
 
     try {
-      const meta = await this.zarrStore.getResolutionLevelMetadata(level.asset)
-      level.shape = meta.shape
-      level.chunks = meta.chunks
-      // Only set scaleFactor/addOffset if defined - leave undefined for dataset-level fallback
-      if (meta.scaleFactor !== undefined) {
-        level.scaleFactor = meta.scaleFactor
-      }
-      if (meta.addOffset !== undefined) {
-        level.addOffset = meta.addOffset
-      }
-      level.fillValue = meta.fillValue
-      level.dtype = meta.dtype
+      this.applyLevelMetadata(
+        level,
+        await this.zarrStore.getResolutionLevelMetadata(level.asset)
+      )
     } catch (err) {
       console.warn(`Failed to load metadata for level ${level.asset}:`, err)
       // Already marked as fetched - won't retry
     }
+  }
+
+  /** Copy fetched level metadata onto the level, keeping known scale/offset. */
+  private applyLevelMetadata(
+    level: ResolutionLevel,
+    meta: Awaited<ReturnType<ZarrStore['getResolutionLevelMetadata']>>
+  ): void {
+    level.shape = meta.shape
+    level.chunks = meta.chunks
+    // Left undefined for the dataset-level fallback
+    if (meta.scaleFactor !== undefined) level.scaleFactor = meta.scaleFactor
+    if (meta.addOffset !== undefined) level.addOffset = meta.addOffset
+    level.fillValue = meta.fillValue
+    level.dtype = meta.dtype
   }
 
   /**
@@ -588,19 +604,10 @@ export class RegionRenderer {
         this.levelMetadataFetched.add(index)
 
         try {
-          const meta = await this.zarrStore.getResolutionLevelMetadata(
-            level.asset
+          this.applyLevelMetadata(
+            level,
+            await this.zarrStore.getResolutionLevelMetadata(level.asset)
           )
-          level.shape = meta.shape
-          level.chunks = meta.chunks
-          if (meta.scaleFactor !== undefined) {
-            level.scaleFactor = meta.scaleFactor
-          }
-          if (meta.addOffset !== undefined) {
-            level.addOffset = meta.addOffset
-          }
-          level.fillValue = meta.fillValue
-          level.dtype = meta.dtype
         } catch (err) {
           console.warn(`Failed to load shape for level ${level.asset}:`, err)
         }
@@ -625,12 +632,11 @@ export class RegionRenderer {
   }
 
   /**
-   * Evict oldest regions when cache exceeds limit (LRU eviction).
-   * Uses Map iteration order (oldest first).
-   * Never evicts currently visible regions.
+   * Evict the least recently used unprotected regions while the cache is
+   * over its limits.
    */
   private evictOldRegions(gl: WebGL2RenderingContext): void {
-    this.regionCache.evict(gl, { wantedCount: this.wantedKeys.size })
+    this.regionCache.evict(gl)
   }
 
   /**
@@ -787,8 +793,14 @@ export class RegionRenderer {
       tileId
     )}${extentKey}`
     const memo = this.tileRegionsMemo.get(key)
-    if (memo) return memo
-    if (this.tileRegionsMemo.size > 4096) this.tileRegionsMemo.clear()
+    if (memo) {
+      setBounded(this.tileRegionsMemo, key, memo, MAX_TILE_REGION_PLANS)
+      return memo
+    }
+    const remember = (regions: RegionCoordinate[]) => {
+      setBounded(this.tileRegionsMemo, key, regions, MAX_TILE_REGION_PLANS)
+      return regions
+    }
     if (this.worldMapping) {
       const regions = getRegionsInWorldBox({
         box: getTileBounds(tileId),
@@ -798,8 +810,12 @@ export class RegionRenderer {
         mapping: this.worldMapping,
         latIsAscending: this.latIsAscending,
       })
-      this.tileRegionsMemo.set(key, regions)
-      return regions
+      return remember(regions)
+    }
+    let regionBoxes = this.regionBoxes.get(levelIndex)
+    if (!regionBoxes) {
+      regionBoxes = new Map()
+      this.regionBoxes.set(levelIndex, regionBoxes)
     }
     const regions: RegionCoordinate[] = []
     const seen = new Set<string>()
@@ -815,6 +831,7 @@ export class RegionRenderer {
         projection: this.projection,
         latIsAscending: this.latIsAscending,
         strict: true,
+        regionBoxes,
       })) {
         const regionKey = `${region.regionX},${region.regionY}`
         if (seen.has(regionKey)) continue
@@ -822,8 +839,7 @@ export class RegionRenderer {
         regions.push(region)
       }
     }
-    this.tileRegionsMemo.set(key, regions)
-    return regions
+    return remember(regions)
   }
 
   /**
@@ -1116,10 +1132,11 @@ export class RegionRenderer {
   }
 
   /**
-   * Estimated pixel bytes of one region once fetched, from its extent in the
-   * level (regions grown past the array, and edge regions, hold less), the
-   * bands the selector reads and the form they are kept in: integer dtypes
-   * stay native for band-sampling shaders, everything else is float32.
+   * Estimated pixel bytes of one region once fetched and uploaded, from its
+   * extent in the level (regions grown past the array, and edge regions,
+   * hold less), the bands the selector reads and the texture that holds
+   * them: integer dtypes stay native in a band texture, the main texture is
+   * float32.
    */
   private regionBytes(
     runtime: LevelRuntime,
@@ -1744,8 +1761,8 @@ export class RegionRenderer {
    * Reset visible region state after a level switch.
    * This clears stale coordinates from the previous level and forces
    * a fresh viewport calculation on the next update.
-   * Note: We intentionally do NOT clear visibleRegionKeys here - old regions
-   * need eviction protection until new level's regions are computed.
+   * Eviction protection is left as is: old regions stay protected until the
+   * new level's regions are computed.
    */
   private resetVisibleRegions(): void {
     this.wantedRegions = new Map()
@@ -1786,6 +1803,7 @@ export class RegionRenderer {
     // state (map bounds or transformer unavailable), so keep the previous
     // set rather than unprotect regions that are still rendered.
     const tiles = this.syntheticCover ?? this.requestedTiles()
+    let used: string[] = []
     if (tiles.length > 0) {
       const drawable = this.drawableWith(gl)
       const retained = new Set<string>()
@@ -1794,19 +1812,19 @@ export class RegionRenderer {
         if (draw.ready) continue
         for (const region of draw.regions) retained.add(region.key)
       }
-      this.regionCache.rebuildProtection([...wantedKeys, ...retained], {
-        retainKeysNotMatching: '',
-      })
+      this.regionCache.rebuildProtection([...wantedKeys, ...retained])
+      used = [...retained, ...wantedKeys]
     } else if (wantedKeys.size > 0) {
       const pending = this.wantedCovered() ? [] : this.pendingAreas()
-      this.regionCache.rebuildProtection(wantedKeys, {
-        retain: (key) => {
-          const bounds = this.regionCache.get(key)?.mercatorBounds
-          return (
-            !!bounds && pending.some((area) => boundsIntersect(area, bounds))
-          )
-        },
+      const retained: string[] = []
+      this.regionCache.rebuildProtection(wantedKeys, (key) => {
+        const bounds = this.regionCache.get(key)?.mercatorBounds
+        const keep =
+          !!bounds && pending.some((area) => boundsIntersect(area, bounds))
+        if (keep) retained.push(key)
+        return keep
       })
+      used = [...retained, ...wantedKeys]
     }
 
     // Abort in-flight fetches for regions no longer wanted.
@@ -1880,6 +1898,7 @@ export class RegionRenderer {
       const cy = center.reduce((sum, r) => sum + r.regionY, 0) / center.length
       prioritizeQueuedFetches(this.requestCanceller, cx, cy)
     }
+    if (dispatched || viewportChanged) this.regionCache.touch(used)
     // Always evict: fetches started on an earlier update have since landed,
     // and their bytes count towards the budget.
     this.evictOldRegions(gl)
@@ -2054,7 +2073,6 @@ export class RegionRenderer {
       context.shaderData,
       context.customShaderConfig,
       useMapbox,
-      useWgs84 || useDirectEcef,
       useDirectEcef
     )
 
@@ -2136,11 +2154,7 @@ export class RegionRenderer {
     }
   }
 
-  /**
-   * Render all loaded regions using the unified render path.
-   * Note: Regions have geometry already positioned in mercator space,
-   * so we disable the equirectangular shader correction to avoid double transformation.
-   */
+  /** Draw the planned regions in each world copy. */
   private renderRegions(
     renderer: ZarrRenderer,
     shaderProgram: ShaderProgram,

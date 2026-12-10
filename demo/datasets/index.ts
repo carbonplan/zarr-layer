@@ -23,6 +23,8 @@ export const DATASETS: Dataset<any>[] = [
     clim: [0, 50],
     colormap: 'fire',
     zarrVersion: 3,
+    maxTime: 4,
+    timeSelectorType: 'index',
     info: 'Ocean Temperature (EPSG:3857)',
     sourceInfo: 'Zarr v3 tiled pyramid. EPSG:3857, time dimension.',
   }),

@@ -167,7 +167,7 @@ function seedFallbackRegion(
 
   const cache = seam(renderer).regionCache
   cache.set(region.key, region)
-  cache.rebuildProtection([region.key], { retainKeysNotMatching: '' })
+  cache.rebuildProtection([region.key])
   return region
 }
 
@@ -878,10 +878,10 @@ describe('RegionRenderer with a region whose fetch fails', () => {
     // The fixture's grid never leaves the viewport's margin, so the region
     // is unprotected by hand, as leaving the viewport would.
     cache.rebuildProtection(
-      [...cache.entries()].map(([k]) => k).filter((k) => k !== key),
-      { retainKeysNotMatching: '' }
+      [...cache.entries()].map(([k]) => k).filter((k) => k !== key)
     )
-    cache.evict(gl, { maxBytes: 0 })
+    cache.limits.maxBytes = 0
+    cache.evict(gl)
     expect(cache.get(key)).toBeUndefined()
 
     renderer.update(map, gl)

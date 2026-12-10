@@ -114,6 +114,8 @@ const NUMERIC_DTYPES = new Set<string>([
   'uint16',
   'int32',
   'uint32',
+  'int64',
+  'uint64',
   'float16',
   'float32',
   'float64',
@@ -363,6 +365,10 @@ export class RegionFetcher {
     const actualW = xEnd - xStart
     const actualH = yEnd - yStart
 
+    // Only a store read's failure may be one worth retrying; anything thrown
+    // while turning the bytes into a region is final.
+    let readFailed = false
+
     try {
       // Build base slice args with spatial region bounds
       const baseSliceArgs = [...snapshot.baseSliceArgs]
@@ -413,6 +419,14 @@ export class RegionFetcher {
       // Fetch data for all channels
       const bandArrays: BandArray[] = []
 
+      const read = (sliceArgs: (number | zarr.Slice | null)[]) =>
+        zarr
+          .get(snapshot.zarrArray, sliceArgs, { signal: controller.signal })
+          .catch((err: unknown) => {
+            readFailed = true
+            throw err
+          })
+
       const isStale = () =>
         controller.signal.aborted ||
         this.context.isRemoved() ||
@@ -422,9 +436,9 @@ export class RegionFetcher {
         // Single channel - simple fetch
         if (isStale()) return
 
-        const result = (await zarr.get(snapshot.zarrArray, baseSliceArgs, {
-          signal: controller.signal,
-        })) as { data: ArrayLike<number> }
+        const result = (await read(baseSliceArgs)) as {
+          data: ArrayLike<number>
+        }
 
         if (isStale()) return
 
@@ -440,9 +454,7 @@ export class RegionFetcher {
             contiguousRange.start,
             contiguousRange.start + numChannels
           )
-          const result = (await zarr.get(snapshot.zarrArray, sliceArgs, {
-            signal: controller.signal,
-          })) as {
+          const result = (await read(sliceArgs)) as {
             data: ArrayLike<number> & {
               subarray(begin: number, end: number): ArrayLike<number>
             }
@@ -468,13 +480,7 @@ export class RegionFetcher {
           }
 
           // Fetch all bands in parallel
-          const results = await Promise.all(
-            allSliceArgs.map((sliceArgs) =>
-              zarr.get(snapshot.zarrArray, sliceArgs, {
-                signal: controller.signal,
-              })
-            )
-          )
+          const results = await Promise.all(allSliceArgs.map(read))
 
           if (isStale()) return
 
@@ -592,7 +598,7 @@ export class RegionFetcher {
             region.retry?.selectorVersion === fetchSelectorVersion
               ? region.retry.attempts + 1
               : 1
-          if (shouldRetry(classifyFetchFailure(err), attempts)) {
+          if (readFailed && shouldRetry(classifyFetchFailure(err), attempts)) {
             if (attempts === 1) {
               console.warn(`[fetchRegion] Retrying region ${key}:`, err)
             }

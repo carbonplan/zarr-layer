@@ -477,7 +477,8 @@ describe('per-tile level selection', () => {
     for (const key of coarseKeys) {
       expect(cache.isProtected(key)).toBe(false)
     }
-    cache.evict(gl, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(gl)
     expect([...cache].every(([key]) => key.startsWith('1:'))).toBe(true)
   })
 
@@ -670,7 +671,8 @@ describe('per-tile level selection', () => {
     expect(coarse.length).toBeGreaterThan(0)
     for (const key of coarse) expect(cache.isProtected(key)).toBe(true)
 
-    cache.evict(failing, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(failing)
     for (const key of coarse) expect(cache.get(key)).toBeDefined()
     const draws = seam(renderer).plannedDraws(failing)
     expect(draws.length).toBeGreaterThan(0)
@@ -712,7 +714,8 @@ describe('per-tile level selection', () => {
       expect(cache.isProtected(draw.region.key)).toBe(true)
     }
 
-    cache.evict(gl, { maxBytes: 1 })
+    cache.limits.maxBytes = 1
+    cache.evict(gl)
     for (const draw of draws) expect(cache.get(draw.region.key)).toBeDefined()
     await settle(renderer)
   })
@@ -1251,13 +1254,13 @@ describe('region byte budget', () => {
   })
 
   it('holds tiles the draped hooks drew to the byte budget', async () => {
-    // Regions of 32x64 float32 pixels, 8 KB of data and 8 KB of texture
-    // each, against a 1 MB cache: an update may want half of it, 32
-    // regions, well short of the region budget. The world tile needs all
-    // 4096 regions of the only level.
+    // Regions of 32x64 float32 pixels, an 8 KB texture each once uploaded,
+    // against a 512 KB cache: an update may want half of it, 32 regions,
+    // well short of the region budget. The world tile needs all 4096
+    // regions of the only level.
     const { renderer, gl } = await makeRenderer({
       wide: true,
-      limits: { maxBytes: 1024 * 1024 },
+      limits: { maxBytes: 512 * 1024 },
     })
     const map = { ...viewportAt(0), getCenter: () => ({ lng: 0, lat: 0 }) }
     renderer.update(map, gl)
@@ -1276,17 +1279,17 @@ describe('region byte budget', () => {
     for (const key of seam(renderer).wantedKeys) {
       bytes += regionByteLength(cache.get(key)!)
     }
-    expect(bytes).toBe(512 * 1024)
+    expect(bytes).toBe(256 * 1024)
   })
 })
 
 describe("the view's own tile cover", () => {
   it('is wanted in full past the byte budget when no coarser level fits', async () => {
-    // The same regions against the same 1 MB cache: these are on screen,
+    // The same regions against the same 512 KB cache: these are on screen,
     // and leaving most of them blank helps no one.
     const { renderer, gl } = await makeRenderer({
       wide: true,
-      limits: { maxBytes: 1024 * 1024 },
+      limits: { maxBytes: 512 * 1024 },
     })
     const map = { ...viewportAt(0), getCenter: () => ({ lng: 0, lat: 0 }) }
     renderer.update(map, gl)
@@ -1405,13 +1408,13 @@ describe("the view's own tile cover", () => {
 
 describe('region byte estimates', () => {
   it('estimates regions grown past the array at the extent they hold', async () => {
-    // Grown regions are 128x128 pixels, 128 KB each of float32 data and
-    // texture, but the array holds only 64x128 and 64x64 of them, 96 KB
-    // together. The update may want 112 KB: estimated at full size not even
-    // the first region fits.
+    // Grown regions are 128x128 pixels, a 64 KB float32 texture each, but
+    // the array holds only 64x128 and 64x64 of them, 48 KB together. The
+    // update may want 56 KB: estimated at full size not even the first
+    // region fits.
     const { renderer, gl } = await makeRenderer({
       grown: true,
-      limits: { maxBytes: 2 * 112 * 1024 },
+      limits: { maxBytes: 2 * 56 * 1024 },
     })
     const map = viewportAt(0)
     renderer.update(map, gl)
@@ -1432,18 +1435,18 @@ describe('region byte estimates', () => {
     const bytes = [...seam(renderer).wantedKeys].map((key) =>
       regionByteLength(cache.get(key)!)
     )
-    expect(bytes).toEqual([64 * 1024, 32 * 1024])
+    expect(bytes).toEqual([32 * 1024, 16 * 1024])
   })
 
   it('wants the single nearest region when it alone exceeds the budget', async () => {
-    // 16 KB regions under a world tile the draped hooks drew, against an
-    // update budget of 8 KB:
+    // 8 KB regions under a world tile the draped hooks drew, against an
+    // update budget of 4 KB:
     // a blank view helps no one, so the region nearest the map center is
     // wanted, and nothing more. The world tile shows what it has.
     const world: TileRequest = { tileId: { z: 0, x: 0, y: 0 }, zoom: 0 }
     const { renderer, gl } = await makeRenderer({
       wide: true,
-      limits: { maxBytes: 16 * 1024 },
+      limits: { maxBytes: 8 * 1024 },
     })
     // Column 32 (lon 0..5.6), row 31 (lat 0..2.8) holds the center.
     let map = { ...viewportAt(0), getCenter: () => ({ lng: 2, lat: 1 }) }
@@ -1475,7 +1478,7 @@ describe('region byte estimates', () => {
     const world: TileRequest = { tileId: { z: 0, x: 0, y: 0 }, zoom: 0 }
     const { renderer, gl } = await makeRenderer({
       wide: true,
-      limits: { maxBytes: 64 * 1024 },
+      limits: { maxBytes: 32 * 1024 },
     })
     const map = { ...viewportAt(0), getCenter: () => ({ lng: 2, lat: 1 }) }
     renderer.update(map, gl)

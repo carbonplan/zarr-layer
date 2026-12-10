@@ -33,9 +33,3 @@ export const SPATIAL_DIMENSION_ALIASES: Record<'lat' | 'lon', string[]> = {
   lat: ['lat', 'latitude', 'y'],
   lon: ['lon', 'longitude', 'x', 'lng'],
 }
-
-/** Flat set of all spatial dimension names */
-export const SPATIAL_DIM_NAMES = new Set([
-  ...SPATIAL_DIMENSION_ALIASES.lat,
-  ...SPATIAL_DIMENSION_ALIASES.lon,
-])

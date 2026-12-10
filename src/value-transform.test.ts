@@ -151,6 +151,29 @@ describe('decodeValues', () => {
     expect(Array.from(out)).toEqual([2, NaN])
   })
 
+  it('reads int64 arrays, matching the fill before scaling', () => {
+    const out = decodeValues(
+      new BigInt64Array([-9999n, 0n, 5n, -3n]) as unknown as ArrayLike<number>,
+      { scale: 2, offset: 1, fill: -9999 },
+      new Float32Array(4)
+    )
+    expect(Array.from(out)).toEqual([NaN, 1, 11, -5])
+  })
+
+  it('reads uint64 arrays, with a divisor', () => {
+    const out = decodeValues(
+      new BigUint64Array([
+        0n,
+        4n,
+        2n ** 64n - 1n,
+      ]) as unknown as ArrayLike<number>,
+      { scale: 0.5, offset: 2, fill: 2 ** 64 - 1 },
+      new Float64Array(3),
+      2
+    )
+    expect(Array.from(out)).toEqual([1, 2, NaN])
+  })
+
   it('reads bool arrays', () => {
     const out = decodeValues(
       new BoolArray([true, false]) as unknown as ArrayLike<number>,

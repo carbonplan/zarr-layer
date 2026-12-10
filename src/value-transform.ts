@@ -67,6 +67,16 @@ export function decodeValues<T extends Float32Array | Float64Array>(
     : Float32Array.from(raw as unknown as Iterable<number>)
   const { scale, offset } = transform
   const fill = transform.fill ?? NaN
+  // int64 reads are bigints; beyond 2^53 they round, which a float output
+  // does anyway.
+  if (values instanceof BigInt64Array || values instanceof BigUint64Array) {
+    for (let i = 0; i < values.length; i++) {
+      const r = Number(values[i])
+      const v = r === fill ? NaN : r * scale + offset
+      out[i] = v - v === 0 ? v / divisor : NaN
+    }
+    return out
+  }
   for (let i = 0; i < values.length; i++) {
     const r = values[i]
     const v = r === fill ? NaN : r * scale + offset

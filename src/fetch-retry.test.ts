@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import * as zarr from 'zarrita'
 import {
   RETRY_MAX_DELAY_MS,
   classifyFetchFailure,
@@ -34,6 +35,48 @@ describe('classifyFetchFailure', () => {
     })
     expect(classifyFetchFailure(wrapped)).toBe('transient')
     expect(classifyFetchFailure({ status: 404 })).toBe('permanent')
+  })
+})
+
+describe('classifyFetchFailure on zarrita errors', () => {
+  const openArray = async (chunk: Uint8Array) => {
+    const metadata = {
+      zarr_format: 3,
+      node_type: 'array',
+      shape: [4],
+      data_type: 'float32',
+      chunk_grid: { name: 'regular', configuration: { chunk_shape: [4] } },
+      chunk_key_encoding: {
+        name: 'default',
+        configuration: { separator: '/' },
+      },
+      fill_value: 0,
+      codecs: [
+        { name: 'bytes', configuration: { endian: 'little' } },
+        { name: 'gzip', configuration: { level: 1 } },
+      ],
+      attributes: {},
+    }
+    const entries = new Map<string, Uint8Array>([
+      ['/zarr.json', new TextEncoder().encode(JSON.stringify(metadata))],
+      ['/c/0', chunk],
+    ])
+    const store = { get: async (key: string) => entries.get(key) }
+    return zarr.open.v3(zarr.root(store), { kind: 'array' })
+  }
+
+  it('treats a chunk that cannot be decoded as permanent', async () => {
+    const array = await openArray(new Uint8Array([1, 2, 3]))
+    const err = await zarr.get(array).catch((e: unknown) => e)
+    expect(zarr.isZarritaError(err, 'CodecPipelineError')).toBe(true)
+    expect(classifyFetchFailure(err)).toBe('permanent')
+  })
+
+  it('treats a selection outside the array as permanent', async () => {
+    const array = await openArray(new Uint8Array([1, 2, 3]))
+    const err = await zarr.get(array, [9]).catch((e: unknown) => e)
+    expect(zarr.isZarritaError(err, 'InvalidSelectionError')).toBe(true)
+    expect(classifyFetchFailure(err)).toBe('permanent')
   })
 })
 

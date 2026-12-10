@@ -69,7 +69,7 @@ describe('resolveSelectionIndex', () => {
     expect(mockedLoadDimensionValues).not.toHaveBeenCalled()
   })
 
-  it('treats a numeric value missing from preloaded coords as an index', async () => {
+  it('throws for a number missing from preloaded coords, listing values', async () => {
     const context = makeContext({
       zarrStore: {
         coordinates: { time: [2000, 2001] },
@@ -77,7 +77,51 @@ describe('resolveSelectionIndex', () => {
         version: 3,
       } as unknown as ZarrStore,
     })
-    expect(await resolveSelectionIndex(context, 'time', DIM_INFO, 7)).toBe(7)
+    await expect(
+      resolveSelectionIndex(context, 'time', DIM_INFO, 7)
+    ).rejects.toThrow(/'7'.*'time'.*2000, 2001/)
+    await expect(
+      resolveSelectionIndex(context, 'time', DIM_INFO, 7)
+    ).rejects.toBeInstanceOf(SelectorResolutionError)
+  })
+
+  it('throws for a number missing from coordinates read on demand', async () => {
+    mockedLoadDimensionValues.mockResolvedValue([10, 20, 30])
+    const context = makeContext({
+      zarrStore: {
+        coordinates: {},
+        root: {},
+        version: 3,
+      } as unknown as ZarrStore,
+    })
+    await expect(
+      resolveSelectionIndex(context, 'time', DIM_INFO, 1)
+    ).rejects.toBeInstanceOf(SelectorResolutionError)
+  })
+
+  it('treats a number as an index when the coordinate array is empty', async () => {
+    mockedLoadDimensionValues.mockResolvedValue([])
+    const context = makeContext({
+      zarrStore: {
+        coordinates: {},
+        root: {},
+        version: 3,
+      } as unknown as ZarrStore,
+    })
+    expect(await resolveSelectionIndex(context, 'time', DIM_INFO, 2)).toBe(2)
+  })
+
+  it('treats a number as an index when the coordinate array cannot be read', async () => {
+    mockedLoadDimensionValues.mockRejectedValue(new Error('404'))
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const context = makeContext({
+      zarrStore: {
+        coordinates: {},
+        root: {},
+        version: 3,
+      } as unknown as ZarrStore,
+    })
+    expect(await resolveSelectionIndex(context, 'time', DIM_INFO, 2)).toBe(2)
   })
 
   it('throws for a string missing from preloaded coords, listing values', async () => {

@@ -138,6 +138,10 @@ export async function buildSliceArgsForSelector(
 
   assertSelectorKeysAreDimensions(selector, context.dimIndices)
 
+  // One coordinate read per dimension for every value of this selector, so a
+  // dimension whose coordinates cannot be read fails once, not per value.
+  const coordinateReads: CoordinateReads = new Map()
+
   for (const dimName of Object.keys(context.dimIndices)) {
     const dimInfo = context.dimIndices[dimName]
 
@@ -177,12 +181,13 @@ export async function buildSliceArgsForSelector(
           const resolvedIndices: number[] = []
           const labelValues: (number | string)[] = []
           for (const val of multiValues) {
-            const idx = await resolveSelectionIndex(
+            const idx = await resolveIndex(
               context,
               dimName,
               dimInfo,
               val,
-              selectionType
+              selectionType,
+              coordinateReads
             )
             resolvedIndices.push(idx)
             labelValues.push(val)
@@ -198,12 +203,13 @@ export async function buildSliceArgsForSelector(
           const primaryValue = Array.isArray(selectionValue)
             ? selectionValue[0]
             : selectionValue
-          sliceArgs[dimInfo.index] = await resolveSelectionIndex(
+          sliceArgs[dimInfo.index] = await resolveIndex(
             context,
             dimName,
             dimInfo,
             primaryValue,
-            selectionType
+            selectionType,
+            coordinateReads
           )
         }
       } else {
@@ -228,7 +234,8 @@ function unresolvedSelectionIndex(
   value: number | string,
   coords: (number | string)[] | null
 ): number {
-  if (typeof value === 'number') return value
+  // With no coordinates to match against, a number is the index.
+  if (typeof value === 'number' && !coords?.length) return value
   const detail = coords
     ? `Available values: [${coords.slice(0, 10).join(', ')}${
         coords.length > 10 ? ', ...' : ''
@@ -256,16 +263,35 @@ function unreadableCoordinateIndex(
   )
 }
 
+type DimInfo = {
+  index: number
+  name: string
+  array: zarr.Array<zarr.DataType> | null
+}
+
+type CoordinateRead =
+  | { coords: (number | string)[]; error?: undefined }
+  | { coords?: undefined; error: unknown }
+
+type CoordinateReads = Map<string, Promise<CoordinateRead>>
+
 export async function resolveSelectionIndex(
   context: SelectorResolutionContext,
   dimName: string,
-  dimInfo: {
-    index: number
-    name: string
-    array: zarr.Array<zarr.DataType> | null
-  },
+  dimInfo: DimInfo,
   value: number | string | [number, number] | undefined,
   type?: 'index' | 'value'
+): Promise<number> {
+  return resolveIndex(context, dimName, dimInfo, value, type)
+}
+
+async function resolveIndex(
+  context: SelectorResolutionContext,
+  dimName: string,
+  dimInfo: DimInfo,
+  value: number | string | [number, number] | undefined,
+  type?: 'index' | 'value',
+  coordinateReads?: CoordinateReads
 ): Promise<number> {
   if (type === 'index') {
     return typeof value === 'number' ? value : 0
@@ -293,6 +319,25 @@ export async function resolveSelectionIndex(
     return unresolvedSelectionIndex(dimName, value, null)
   }
 
+  let read = coordinateReads?.get(dimName)
+  if (!read) {
+    read = readCoordinates(context, context.zarrStore.root, dimName, dimInfo)
+    coordinateReads?.set(dimName, read)
+  }
+  const { coords, error } = await read
+  if (!coords) return unreadableCoordinateIndex(dimName, value, error)
+
+  const coordIdx = coords.indexOf(value)
+  if (coordIdx >= 0) return coordIdx
+  return unresolvedSelectionIndex(dimName, value, coords)
+}
+
+async function readCoordinates(
+  context: SelectorResolutionContext,
+  root: NonNullable<ZarrStore['root']>,
+  dimName: string,
+  dimInfo: DimInfo
+): Promise<CoordinateRead> {
   // Multiscale coordinate arrays live beneath each level; single-level
   // coordinates remain at the root.
   let levelInfo: string | null = null
@@ -304,17 +349,16 @@ export async function resolveSelectionIndex(
     levelInfo = context.levels[safeIdx]?.asset ?? null
   }
 
-  let coords: (number | string)[]
   try {
     const loaded = await loadDimensionValues(
       context.dimensionValues,
       levelInfo,
       dimInfo,
-      context.zarrStore.root,
+      root,
       context.zarrStore.version
     )
     context.dimensionValues[dimName] = loaded
-    coords = loaded as (number | string)[]
+    return { coords: loaded as (number | string)[] }
   } catch (err) {
     // Failed reads are retried, so warn once per dimension.
     if (!context.warnedDimensions.has(dimName)) {
@@ -324,12 +368,8 @@ export async function resolveSelectionIndex(
         err
       )
     }
-    return unreadableCoordinateIndex(dimName, value, err)
+    return { error: err }
   }
-
-  const coordIdx = coords.indexOf(value)
-  if (coordIdx >= 0) return coordIdx
-  return unresolvedSelectionIndex(dimName, value, coords)
 }
 
 /**

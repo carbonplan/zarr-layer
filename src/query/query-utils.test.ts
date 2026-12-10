@@ -75,6 +75,135 @@ describe('buildScanlineTable', () => {
     const row5 = buildScanlineTable(overlapping, 0, 10).get(5)
     expect(row5!.map((x) => Math.round(x))).toEqual([0, 8])
   })
+
+  describe('multipolygon union matches merging members one at a time', () => {
+    function pairwiseUnion(a: number[], b: number[]): number[] {
+      const intervals: [number, number][] = []
+      for (let i = 0; i < a.length - 1; i += 2) intervals.push([a[i], a[i + 1]])
+      for (let i = 0; i < b.length - 1; i += 2) intervals.push([b[i], b[i + 1]])
+      intervals.sort((x, y) => x[0] - y[0])
+      const result: number[] = []
+      let [curStart, curEnd] = intervals[0]
+      for (let i = 1; i < intervals.length; i++) {
+        if (intervals[i][0] <= curEnd) {
+          curEnd = Math.max(curEnd, intervals[i][1])
+        } else {
+          result.push(curStart, curEnd)
+          curStart = intervals[i][0]
+          curEnd = intervals[i][1]
+        }
+      }
+      result.push(curStart, curEnd)
+      return result
+    }
+
+    function referenceTable(
+      members: number[][][][],
+      yStart: number,
+      yEnd: number
+    ): Map<number, number[]> {
+      const merged = new Map<number, number[]>()
+      for (const polygon of members) {
+        const table = buildScanlineTable(
+          { type: 'Polygon', coordinates: polygon },
+          yStart,
+          yEnd
+        )
+        for (const [row, crossings] of table) {
+          const existing = merged.get(row)
+          merged.set(
+            row,
+            existing ? pairwiseUnion(existing, crossings) : crossings
+          )
+        }
+      }
+      return merged
+    }
+
+    function mulberry32(seed: number) {
+      return () => {
+        seed = (seed + 0x6d2b79f5) | 0
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+
+    function randomMember(rand: () => number): number[][][] {
+      // Integer corners make members touch and share edges often.
+      const snap = rand() < 0.5
+      const coord = (scale: number) =>
+        snap ? Math.floor(rand() * scale) : rand() * scale
+      const vertices = 3 + Math.floor(rand() * 4)
+      const cx = coord(40)
+      const cy = coord(30)
+      const outer: number[][] = []
+      for (let v = 0; v < vertices; v++) {
+        const angle = (v / vertices) * 2 * Math.PI
+        const r = 1 + coord(8)
+        outer.push([cx + r * Math.cos(angle), cy + r * Math.sin(angle)])
+      }
+      outer.push(outer[0])
+      if (rand() < 0.2) {
+        const hole = [
+          [cx - 0.5, cy - 0.5],
+          [cx + 0.5, cy - 0.5],
+          [cx + 0.5, cy + 0.5],
+          [cx - 0.5, cy + 0.5],
+          [cx - 0.5, cy - 0.5],
+        ]
+        return [outer, hole]
+      }
+      if (rand() < 0.3) {
+        const x0 = coord(40)
+        const y0 = coord(30)
+        const w = 1 + coord(10)
+        const h = 1 + coord(10)
+        return rect(x0, y0, x0 + w, y0 + h).coordinates as number[][][]
+      }
+      return [outer]
+    }
+
+    it('on random member sets', () => {
+      const rand = mulberry32(12345)
+      for (let trial = 0; trial < 300; trial++) {
+        const count = 2 + Math.floor(rand() * 30)
+        const members = Array.from({ length: count }, () => randomMember(rand))
+        const yStart = Math.floor(rand() * 10)
+        const yEnd = yStart + 5 + Math.floor(rand() * 40)
+        const actual = buildScanlineTable(
+          { type: 'MultiPolygon', coordinates: members },
+          yStart,
+          yEnd
+        )
+        const expected = referenceTable(members, yStart, yEnd)
+        expect([...actual.keys()]).toEqual([...expected.keys()])
+        for (const [row, crossings] of expected) {
+          expect(actual.get(row)).toEqual(crossings)
+        }
+      }
+    })
+
+    it('stays fast with many side-by-side members', () => {
+      const members = Array.from({ length: 2000 }, (_, i) => [
+        [
+          [i * 2, 0],
+          [i * 2 + 1.5, 0],
+          [i * 2 + 1.5, 500],
+          [i * 2, 500],
+          [i * 2, 0],
+        ],
+      ])
+      const start = performance.now()
+      const table = buildScanlineTable(
+        { type: 'MultiPolygon', coordinates: members },
+        0,
+        500
+      )
+      expect(performance.now() - start).toBeLessThan(2000)
+      expect(table.get(250)).toHaveLength(4000)
+    })
+  })
 })
 
 describe('preprocessQueryGeometry', () => {

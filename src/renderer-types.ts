@@ -34,20 +34,15 @@ export interface MapboxParams {
 /**
  * Projection modes: {backend}-{input path}
  *
- * 'maplibre'       — Mercator-input path for MapLibre (EPSG:3857, EPSG:4326 via projectTile)
- * 'maplibre-proj4' — WGS84-input path for MapLibre (proj4 vertices → Mercator via projectTile)
- * 'maplibre-ecef'  — ECEF path for MapLibre globe (proj4 or EPSG:4326 vertices → sphere).
- *                    Needed for globe rendering that must reach the poles,
- *                    since the regular MapLibre paths still start from Mercator-style geometry.
- * 'mapbox'         — Mercator-input path for Mapbox
- * 'mapbox-proj4'   — WGS84-input path for Mapbox (proj4 vertices → Mercator in shader)
- * 'mapbox-ecef'    — ECEF path for Mapbox globe (proj4 or EPSG:4326 vertices → sphere)
+ * 'maplibre-proj4' — flat MapLibre path (region-local Mercator deltas, eye coords)
+ * 'maplibre-ecef'  — MapLibre globe path (Mercator deltas → sphere), which
+ *                    reaches the poles
+ * 'mapbox-proj4'   — Mapbox flat path and draped globe morph
+ * 'mapbox-ecef'    — direct Mapbox globe path (Mercator deltas → sphere)
  */
 export type ProjectionMode =
-  | 'maplibre'
   | 'maplibre-proj4'
   | 'maplibre-ecef'
-  | 'mapbox'
   | 'mapbox-proj4'
   | 'mapbox-ecef'
 

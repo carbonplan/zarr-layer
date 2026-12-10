@@ -40,11 +40,21 @@ describe('ColormapState build', () => {
     expect(Array.from(cm.floatData)).toEqual([0, 0, 0, 1, 1, 1])
   })
 
+  it('expands 3-digit hex colors', () => {
+    const cm = new ColormapState(['#000', '#fff', '#f80'])
+    expect(cm.colors).toEqual([
+      [0, 0, 0],
+      [255, 255, 255],
+      [255, 136, 0],
+    ])
+  })
+
   it('rejects invalid input', () => {
     expect(() => new ColormapState([])).toThrow(/non-empty/)
     expect(() => new ColormapState(['#ff' as string])).toThrow(
       /Invalid hex color/
     )
+    expect(() => new ColormapState(['#ffff'])).toThrow(/Invalid hex color/)
     expect(() => new ColormapState([[1, 2] as unknown as number[]])).toThrow(
       /\[r, g, b\]/
     )

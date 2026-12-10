@@ -9,7 +9,7 @@ import {
 import type { ProjectionContext } from './projection-utils'
 import { sampleEdgesToMercatorBounds } from './projection-utils'
 import type { LevelMeta } from './region-state'
-import type { DimIndicesProps, MapLike, ResolutionLevel } from './types'
+import type { DimIndicesProps, ResolutionLevel } from './types'
 import {
   worldBoundsOf,
   worldToSource,
@@ -88,29 +88,31 @@ export interface LonLatBounds {
   north: number
 }
 
-export function getVisibleRegions({
-  map,
-  xyLimits,
-  levelMeta,
-  projection,
-  latIsAscending,
-}: {
-  map: MapLike
-  xyLimits: XYLimits | null
-  levelMeta: LevelMeta | null
-  projection: ProjectionContext
-  latIsAscending: boolean
-}): RegionCoordinate[] {
-  const bounds = map.getBounds?.()?.toArray?.()
-  if (!bounds) return []
-  const [[west, south], [east, north]] = bounds
-  return getRegionsInBounds({
-    bounds: { west, south, east, north },
-    xyLimits,
-    levelMeta,
-    projection,
-    latIsAscending,
-  })
+/**
+ * A region's WGS84 box, from its corners and edge midpoints projected back
+ * from the source CRS; null when none of them project.
+ */
+export type RegionLonLatBox = LonLatBounds | null
+
+/** Region boxes of one level, keyed by `regionX,regionY`. */
+export type RegionBoxCache = Map<string, RegionLonLatBox>
+
+/** Boxes a RegionBoxCache keeps before dropping its oldest. */
+export const MAX_CACHED_REGION_BOXES = 16384
+
+/**
+ * Set a map entry as its newest, dropping the oldest entry once past `max`,
+ * so a map refreshed on every read keeps the entries in use.
+ */
+export function setBounded<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  max: number
+): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > max) map.delete(map.keys().next().value as K)
 }
 
 /** Regions of a level that overlap a WGS84 bounding box. */
@@ -121,6 +123,7 @@ export function getRegionsInBounds({
   projection,
   latIsAscending,
   strict = false,
+  regionBoxes,
 }: {
   bounds: LonLatBounds
   xyLimits: XYLimits | null
@@ -132,6 +135,12 @@ export function getRegionsInBounds({
    * when projecting it puts the edge a rounding error across.
    */
   strict?: boolean
+  /**
+   * Boxes of this level's regions computed by earlier calls. A box depends
+   * only on the level, its extent, the projection and the row order, so the
+   * cache must be scoped to all four.
+   */
+  regionBoxes?: RegionBoxCache
 }): RegionCoordinate[] {
   if (!xyLimits || !levelMeta) return []
   if (!projection.def || !projection.toWGS84) {
@@ -179,52 +188,98 @@ export function getRegionsInBounds({
   const inset = strict ? STRICT_OVERLAP_DEGREES : 0
   const lonSpan = east >= west ? east - west : east + 360 - west
   if (strict && (lonSpan <= 2 * inset || north - south <= 2 * inset)) return []
-  const regions: RegionCoordinate[] = []
-  for (const { regionX, regionY } of candidates) {
-    const regBounds = getRegionBounds({
+  const regionBox = ({ regionX, regionY }: RegionCoordinate) =>
+    getRegionLonLatBox({
       regionX,
       regionY,
       levelMeta,
       xyLimits,
       latIsAscending,
+      transformer,
     })
-    const xMid = (regBounds.xMin + regBounds.xMax) / 2
-    const yMid = (regBounds.yMin + regBounds.yMax) / 2
-    const samplePoints = [
-      transformer.inverse(regBounds.xMin, regBounds.yMin),
-      transformer.inverse(regBounds.xMax, regBounds.yMin),
-      transformer.inverse(regBounds.xMax, regBounds.yMax),
-      transformer.inverse(regBounds.xMin, regBounds.yMax),
-      transformer.inverse(xMid, regBounds.yMin),
-      transformer.inverse(xMid, regBounds.yMax),
-      transformer.inverse(regBounds.xMin, yMid),
-      transformer.inverse(regBounds.xMax, yMid),
-    ]
-    let regWest = Infinity
-    let regEast = -Infinity
-    let regSouth = Infinity
-    let regNorth = -Infinity
-    let hasValid = false
-    for (const [lon, lat] of samplePoints) {
-      if (!isFinite(lon) || !isFinite(lat)) continue
-      hasValid = true
-      regWest = Math.min(regWest, lon)
-      regEast = Math.max(regEast, lon)
-      regSouth = Math.min(regSouth, lat)
-      regNorth = Math.max(regNorth, lat)
+  const regions: RegionCoordinate[] = []
+  for (const region of candidates) {
+    let box: RegionLonLatBox
+    if (regionBoxes) {
+      const key = `${region.regionX},${region.regionY}`
+      const cached = regionBoxes.get(key)
+      if (cached !== undefined) {
+        box = cached
+      } else {
+        box = regionBox(region)
+        setBounded(regionBoxes, key, box, MAX_CACHED_REGION_BOXES)
+      }
+    } else {
+      box = regionBox(region)
     }
+    if (!box) continue
     const latOverlaps = strict
-      ? regNorth > south + inset && regSouth < north - inset
-      : regNorth >= south && regSouth <= north
+      ? box.north > south + inset && box.south < north - inset
+      : box.north >= south && box.south <= north
     if (
-      hasValid &&
-      lonRangeOverlaps(west + inset, east - inset, regWest, regEast, strict) &&
+      lonRangeOverlaps(
+        west + inset,
+        east - inset,
+        box.west,
+        box.east,
+        strict
+      ) &&
       latOverlaps
     ) {
-      regions.push({ regionX, regionY })
+      regions.push(region)
     }
   }
   return regions
+}
+
+function getRegionLonLatBox({
+  regionX,
+  regionY,
+  levelMeta,
+  xyLimits,
+  latIsAscending,
+  transformer,
+}: {
+  regionX: number
+  regionY: number
+  levelMeta: LevelMeta
+  xyLimits: XYLimits
+  latIsAscending: boolean
+  transformer: { inverse: (x: number, y: number) => [number, number] }
+}): RegionLonLatBox {
+  const regBounds = getRegionBounds({
+    regionX,
+    regionY,
+    levelMeta,
+    xyLimits,
+    latIsAscending,
+  })
+  const xMid = (regBounds.xMin + regBounds.xMax) / 2
+  const yMid = (regBounds.yMin + regBounds.yMax) / 2
+  const samplePoints = [
+    transformer.inverse(regBounds.xMin, regBounds.yMin),
+    transformer.inverse(regBounds.xMax, regBounds.yMin),
+    transformer.inverse(regBounds.xMax, regBounds.yMax),
+    transformer.inverse(regBounds.xMin, regBounds.yMax),
+    transformer.inverse(xMid, regBounds.yMin),
+    transformer.inverse(xMid, regBounds.yMax),
+    transformer.inverse(regBounds.xMin, yMid),
+    transformer.inverse(regBounds.xMax, yMid),
+  ]
+  let west = Infinity
+  let east = -Infinity
+  let south = Infinity
+  let north = -Infinity
+  let hasValid = false
+  for (const [lon, lat] of samplePoints) {
+    if (!isFinite(lon) || !isFinite(lat)) continue
+    hasValid = true
+    west = Math.min(west, lon)
+    east = Math.max(east, lon)
+    south = Math.min(south, lat)
+    north = Math.max(north, lat)
+  }
+  return hasValid ? { west, south, east, north } : null
 }
 
 /** Fast projected viewport prefilter; callers verify inverse overlap. */
@@ -312,7 +367,7 @@ export function getCandidateRegions({
   // sampled longitudes folds source X back on itself (e.g. proj4 adjust_lon),
   // so the srcX min/max span no longer bounds the visible columns. Treat
   // every X region as a candidate; the antimeridian-aware overlap check in
-  // getVisibleRegions then keeps only the columns that are actually visible,
+  // getRegionsInBounds then keeps only the columns that are actually visible,
   // so this widens the search without over-fetching the result (issue #64).
   // A viewport inside the part of the extent beyond ±180 samples as
   // longitudes a turn away from it, so the same widening applies.

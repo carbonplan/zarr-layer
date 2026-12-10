@@ -1,6 +1,9 @@
+import { isZarritaError } from 'zarrita'
+
 /**
  * Transient failures (network, timeout, throttling, 5xx) retry while the
- * region is wanted; other 4xx are final; anything else gets a few attempts.
+ * region is wanted; other 4xx and zarrita's own errors are final; anything
+ * else gets a few attempts.
  */
 export type FetchFailureKind = 'transient' | 'permanent' | 'unknown'
 
@@ -31,6 +34,9 @@ export function classifyFetchFailure(err: unknown): FetchFailureKind {
     if (status >= 500 || TRANSIENT_STATUSES.has(status)) return 'transient'
     if (status >= 400) return 'permanent'
   }
+  // zarrita throws its own errors once the store has answered: bytes a
+  // codec cannot decode, a selection outside the array.
+  if (isZarritaError(err)) return 'permanent'
   // fetch() rejects with a TypeError when the request never got a response.
   if (err instanceof TypeError) return 'transient'
   const name = (err as { name?: unknown })?.name

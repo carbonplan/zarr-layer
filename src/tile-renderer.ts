@@ -49,6 +49,8 @@ export function renderTile({
   regions,
   northUp,
 }: TileRenderParams): boolean {
+  if (regions.length === 0) return false
+
   const tileBounds = getTileBounds(tileId)
 
   const tileMatrix = createTileMatrix(
@@ -59,14 +61,7 @@ export function renderTile({
     northUp
   )
 
-  const { colormapTexture, uniforms, customShaderConfig } = context
-
-  // Determine if we're in globe mode (default true for backwards compatibility)
-  const isGlobe = context.isGlobe ?? true
-
-  // Check if any region uses source-projected mesh positions. This becomes
-  // unconditional when the projection-mode cleanup removes the old variant.
-  const useWgs84 = regions.some((r) => !!r.meshBounds)
+  const { colormapTexture, uniforms, customShaderConfig, isGlobe } = context
 
   // Always use the Mapbox globe-capable shader for tile rendering. It restores
   // absolute Mercator positions from the region-local mesh, then optionally
@@ -74,8 +69,7 @@ export function renderTile({
   const shaderProgram = renderer.getProgram(
     context.shaderData,
     customShaderConfig,
-    true, // useMapbox - always true for tile rendering
-    useWgs84
+    true // useMapbox - always true for tile rendering
   )
   renderer.gl.useProgram(shaderProgram.program)
   renderer.applyCommonUniforms(
@@ -122,7 +116,7 @@ export function renderTile({
       renderable,
       [0], // Tiles don't need world wrapping
       customShaderConfig,
-      useWgs84 ? tileMatrix : null
+      tileMatrix
     )
     if (!rendered) {
       // A drawable region can still become incomplete at this boundary if a

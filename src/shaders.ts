@@ -103,11 +103,6 @@ const SCALE_HANDLING = `
   float sx = scale_x > 0.0 ? scale_x : scale;
   float sy = scale_y > 0.0 ? scale_y : scale;`
 
-/** Transform vertex from local space to normalized Mercator coordinates */
-const VERTEX_TO_MERCATOR = `
-  vec2 mercDelta = vec2(vertex.x * sx, -vertex.y * sy);
-  vec2 merc = mercDelta + vec2(shift_x + u_worldXOffset, shift_y);`
-
 /**
  * Source-projected FLAT path, eye-coords (render-relative-to-eye) decomposition.
  * Canonical explanation — other eye-coords sites reference this block.
@@ -147,30 +142,22 @@ float mercatorYToLatRad(float y) {
   return atan(sinh(t));
 }`
 
-/** MapLibre globe projection output (uses projectTile from prelude) */
-const PROJECT_MAPLIBRE_GLOBE = `
-  gl_Position = projectTile(merc);`
-
 /**
  * Mapbox globe projection output (handles tile render vs globe render).
  *
- * For source-projected `wgs84` input, the linear flat/tile endpoint uses the
- * eye-coords sum (u_anchor_clip + deltaClip), which is sub-pixel precise at
- * high zoom. During the globe morph, keep Mapbox's existing absolute Mercator
- * path because the ECEF blend is nonlinear and only active at low/mid zoom.
+ * The linear flat/tile endpoint uses the eye-coords sum
+ * (u_anchor_clip + deltaClip), which is sub-pixel precise at high zoom. The
+ * globe morph projects absolute Mercator because the ECEF blend is nonlinear
+ * and only active at low/mid zoom.
  *
  * The flat/tile endpoint leaves the perspective divide to the GPU: a pitched
  * camera can sit over a region's mesh, and only an undivided position lets
  * the GPU clip the part behind the camera (w <= 0) and interpolate the
  * varyings with perspective.
  */
-const projectMapboxGlobe = (eyeCoords: boolean): string => {
-  const flatClip = eyeCoords
-    ? 'u_anchor_clip + deltaClip'
-    : 'matrix * vec4(merc, 0.0, 1.0)'
-  return `
+const PROJECT_MAPBOX_GLOBE = `
   if (u_tile_render == 1 || u_globe_transition >= 0.999999) {
-    gl_Position = ${flatClip};
+    gl_Position = u_anchor_clip + deltaClip;
   } else {
     vec4 mercClip = matrix * vec4(merc, 0.0, 1.0);
     mercClip /= mercClip.w;
@@ -189,7 +176,6 @@ const projectMapboxGlobe = (eyeCoords: boolean): string => {
 
     gl_Position = mix(globeClip, mercClip, clamp(u_globe_transition, 0.0, 1.0));
   }`
-}
 
 /**
  * ECEF globe path (MapLibre Y-UP). vertex.xy are layer-anchored MERCATOR deltas;
@@ -244,8 +230,8 @@ const PROJECT_MAPBOX_ECEF = `
   gl_Position.z -= ${MAPBOX_ECEF_DEPTH_BIAS.toExponential(6)} * gl_Position.w;`
 
 /** MapLibre ECEF projection output with globe/flat transition blend.
- * Unlike projectTile(merc), this path starts from WGS84-derived sphere coords,
- * which preserves polar coverage for EPSG:4326/proj4 data.
+ * Starting from sphere coords reconstructed per vertex preserves polar
+ * coverage for EPSG:4326/proj4 data.
  */
 const PROJECT_MAPLIBRE_ECEF = `
   vec4 globePos = u_projection_matrix * vec4(ecef, 1.0);
@@ -268,7 +254,7 @@ const PROJECT_MAPLIBRE_ECEF = `
 // Vertex Shader Types
 // ============================================================================
 
-export type VertexShaderInputSpace = 'mercator' | 'wgs84' | 'wgs84-direct'
+export type VertexShaderInputSpace = 'wgs84' | 'wgs84-direct'
 export type VertexShaderProjection = 'maplibre' | 'mapbox'
 
 interface VertexShaderOptions {
@@ -284,9 +270,9 @@ interface VertexShaderOptions {
 /**
  * Create a vertex shader from composable parts.
  *
- * @param options.inputSpace - 'mercator', 'wgs84' (needs Mercator transform), or 'wgs84-direct' (ECEF)
+ * @param options.inputSpace - 'wgs84' (flat, eye-coords) or 'wgs84-direct' (ECEF)
  * @param options.projection - 'maplibre' or 'mapbox'
- * @param options.shaderData - Required for maplibre projection (provides projectTile prelude)
+ * @param options.shaderData - Required for maplibre projection (provides the prelude)
  */
 export function createVertexShader(options: VertexShaderOptions): string {
   const { inputSpace, projection, shaderData } = options
@@ -301,9 +287,8 @@ export function createVertexShader(options: VertexShaderOptions): string {
   if (isMapboxDirectEcef) {
     uniforms = UNIFORMS_COMMON + UNIFORMS_MAPBOX_ECEF
   } else if (isDirectEcef || projection === 'maplibre') {
-    // MapLibre paths (both projectTile and direct ECEF) use the prelude which
-    // declares PI, projection uniforms, and projectTile(). The ECEF path
-    // references those uniforms directly instead of calling projectTile().
+    // The MapLibre prelude declares PI and the projection uniforms the ECEF
+    // path reads.
     if (!shaderData) {
       throw new Error('shaderData required for MapLibre projection modes')
     }
@@ -311,64 +296,45 @@ export function createVertexShader(options: VertexShaderOptions): string {
     define = shaderData.define
     uniforms = UNIFORMS_COMMON
   } else {
-    // mapbox non-ECEF
     uniforms = UNIFORMS_COMMON + UNIFORMS_MAPBOX_GLOBE
   }
 
-  // Build constants section
-  // PI: only needed for Mapbox (no prelude). MapLibre prelude defines PI for all other paths.
-  // MERCATOR_LAT_LIMIT: needed for wgs84 and wgs84-direct (Mercator fallback clamping)
+  // PI comes from the MapLibre prelude when there is one.
   const constants = [
     !shaderData ? CONST_PI : '',
-    inputSpace === 'wgs84' || (isDirectEcef && projection !== 'mapbox')
-      ? CONST_MERCATOR_LAT_LIMIT
-      : '',
+    !isMapboxDirectEcef ? CONST_MERCATOR_LAT_LIMIT : '',
     projection === 'mapbox' ? CONST_GLOBE_RADIUS : '',
   ]
     .filter(Boolean)
     .join('\n')
 
-  // Build helper functions
-  // FUNC_MERCATOR_Y_TO_LAT (inverts Mercator Y → latitude) is needed by:
-  //  - regular Mapbox globe (projectMapboxGlobe), and
-  //  - both ECEF paths, which now reconstruct latitude from mercator-encoded
-  //    vertices to preserve polar coverage.
+  // The Mapbox globe morph and both ECEF paths invert Mercator Y to latitude.
   let helpers = ''
   if (isDirectEcef || projection === 'mapbox') {
     helpers = FUNC_MERCATOR_Y_TO_LAT
   }
 
-  // Build coordinate transform
   let coordTransform: string
   if (isMapboxDirectEcef) {
     coordTransform = VERTEX_WGS84_TO_ECEF_MAPBOX
   } else if (isDirectEcef) {
     coordTransform = VERTEX_WGS84_TO_ECEF
-  } else if (inputSpace === 'wgs84') {
-    coordTransform = VERTEX_TO_WGS84_TO_MERCATOR
   } else {
-    coordTransform = VERTEX_TO_MERCATOR
+    coordTransform = VERTEX_TO_WGS84_TO_MERCATOR
   }
 
-  // Build projection output
   let projectionOutput: string
   if (isMapboxDirectEcef) {
     projectionOutput = PROJECT_MAPBOX_ECEF
   } else if (isDirectEcef) {
     projectionOutput = PROJECT_MAPLIBRE_ECEF
-  } else if (inputSpace === 'wgs84' && projection === 'maplibre') {
-    // Eye-coords flat output (see VERTEX_TO_WGS84_TO_MERCATOR). Emitted directly
-    // here only for MapLibre: it routes ALL globe transition to the ECEF path
-    // above, so this is reached only when the map is truly flat (a linear
-    // world->clip map). Mapbox can't use the bare output — its non-ECEF program
-    // serves the flat<->globe morph (projectMapboxGlobe).
-    projectionOutput = `  gl_Position = u_anchor_clip + deltaClip;`
   } else if (projection === 'maplibre') {
-    projectionOutput = PROJECT_MAPLIBRE_GLOBE
+    // MapLibre routes every globe transition frame to the ECEF path, so this
+    // flat variant only runs on a linear world->clip map. Mapbox's flat
+    // variant also serves the flat<->globe morph (PROJECT_MAPBOX_GLOBE).
+    projectionOutput = `  gl_Position = u_anchor_clip + deltaClip;`
   } else {
-    // Mapbox flat + globe morph. For the source-projected path, the flat/tile
-    // endpoint uses eye-coords; the globe morph keeps absolute mercator.
-    projectionOutput = projectMapboxGlobe(inputSpace === 'wgs84')
+    projectionOutput = PROJECT_MAPBOX_GLOBE
   }
 
   // Compose final shader

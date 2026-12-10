@@ -9,7 +9,7 @@ export interface RegionState {
   levelIndex: number
   regionX: number
   regionY: number
-  // Data
+  // Data, released with bandData once the main texture holds it
   data: Float32Array | null
   width: number
   height: number
