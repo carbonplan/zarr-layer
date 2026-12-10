@@ -59,7 +59,7 @@
     "@developmentseed/raster-reproject": "^0.8.1",
     "delaunator": "^5.1.0",
     "proj4": "^2.22.0",
-    "zarrita": "^0.7.5"
+    "zarrita": "^0.7.7"
   },
   "lint-staged": {
     "*.{js,ts,tsx,json,md}": "prettier --write"
