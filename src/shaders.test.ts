@@ -134,7 +134,7 @@ describe('createFragmentShaderSource — structure', () => {
     const src = createFragmentShaderSource({ bands: ['temp'] })
     expect(src).toContain('uniform sampler2DArray u_zl_bands;')
     expect(src).toContain('texture(colormap, vec2(rescaled, 0.5))')
-    expect(src).toContain('isnan(temp_tex)')
+    expect(src).toContain('zl_isnan(temp_tex)')
     expect(src).toContain('out vec4 fragColor;')
   })
 
@@ -191,6 +191,37 @@ describe('createFragmentShaderSource — structure', () => {
     expect(src).toContain('uniform float gain;')
     expect(src).toContain('fragColor = vec4(temp * gain')
     expect(src).not.toContain('gl_FragColor')
+  })
+
+  it('backs every isnan call with the bitwise check', () => {
+    const sources = [
+      maplibreFragmentShaderSource,
+      createFragmentShaderSource({ bands: ['a'] }),
+      createFragmentShaderSource({ bands: ['a', 'b'] }),
+      createFragmentShaderSource({ bands: ['a'], bandFormat: 'int' }),
+      createFragmentShaderSource({
+        bands: ['a', 'b'],
+        customFrag:
+          'if (isnan(a) || any(isnan (vec2(a, b)))) discard;\nfragColor = vec4(a);',
+      }),
+    ]
+    for (const src of sources) {
+      // The builtin stays in the helper: ANGLE keys strict float math on it.
+      expect(src).toContain(
+        'return isnan(x) || (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u;'
+      )
+      const main = src.slice(src.indexOf('void main()'))
+      expect(main).toMatch(/\bzl_isnan\s*\(/)
+      expect(main).not.toMatch(/\bisnan\b/)
+    }
+  })
+
+  it('leaves a band named isnan alone', () => {
+    const src = createFragmentShaderSource({
+      bands: ['isnan'],
+      customFrag: 'fragColor = vec4(isnan);',
+    })
+    expect(src).toContain('fragColor = vec4(isnan);')
   })
 
   it('declares explicitly-listed customUniforms', () => {

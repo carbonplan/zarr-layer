@@ -392,6 +392,26 @@ float zl_sinh(float x) {
   return sinh(x);
 }`
 
+/**
+ * Compilers and GPU drivers may assume floats are never NaN and fold
+ * `isnan(x)` to false, so the value's bits are tested too. The builtin call
+ * stays because ANGLE turns on strict float math for shaders that use it, which
+ * custom shaders depend on for their own arithmetic.
+ */
+const FUNC_ISNAN = `
+bool zl_isnan(float x) {
+  return isnan(x) || (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u;
+}
+bvec2 zl_isnan(vec2 x) {
+  return bvec2(zl_isnan(x.x), zl_isnan(x.y));
+}
+bvec3 zl_isnan(vec3 x) {
+  return bvec3(zl_isnan(x.xy), zl_isnan(x.z));
+}
+bvec4 zl_isnan(vec4 x) {
+  return bvec4(zl_isnan(x.xyz), zl_isnan(x.w));
+}`
+
 const FRAGMENT_SAMPLE_COORD = `
   vec2 sample_coord = pix_coord;
   if (u_latLookup == 1) {
@@ -428,13 +448,14 @@ out vec4 color;
 
 ${FRAG_CONST_PI}
 ${FUNC_SINH_SMALL}
+${FUNC_ISNAN}
 
 void main() {
 ${FRAGMENT_CLIP}
 ${FRAGMENT_SAMPLE_COORD}
   float texVal = texture(tex, sample_coord).r;
 
-  if (isnan(texVal)) {
+  if (zl_isnan(texVal)) {
     discard;
   }
 
@@ -535,7 +556,9 @@ export function createFragmentShaderSource(
     }
   }
 
-  processedFragBody = processedFragBody.replace(UNIFORM_REGEX, '')
+  processedFragBody = processedFragBody
+    .replace(UNIFORM_REGEX, '')
+    .replace(/\bisnan(?=\s*\()/g, 'zl_isnan')
 
   const extraUniformsDecl = extractedUniforms.join('\n')
 
@@ -552,7 +575,7 @@ export function createFragmentShaderSource(
     .join('\n')
 
   const fillValueChecks = bands
-    .map((name) => `(isnan(${name}_tex) || isnan(${name}_val))`)
+    .map((name) => `(zl_isnan(${name}_tex) || zl_isnan(${name}_val))`)
     .join(' || ')
 
   return `#version 300 es
@@ -580,6 +603,7 @@ out vec4 fragColor;
 
 ${FRAG_CONST_PI}
 ${FUNC_SINH_SMALL}
+${FUNC_ISNAN}
 ${native ? NATIVE_BAND_READ : ''}
 void main() {
 ${FRAGMENT_CLIP}
@@ -593,7 +617,7 @@ ${
 ${processedFragBody.replace(/gl_FragColor/g, 'fragColor')}`
     : bands.length === 1
     ? `
-  if (isnan(${bands[0]}_tex) || isnan(${bands[0]})) {
+  if (zl_isnan(${bands[0]}_tex) || zl_isnan(${bands[0]})) {
     discard;
   }
 
